@@ -13,10 +13,10 @@ asm_bf16bf16gemm_nn_tc_128_128x128_w4a16_epilogue:
 
 
     ; init stage
-[N--D--s]   MOV.LD.LM.B32 R18, LM4
+[N--D--s]   MOV.LD.LM.B32 R18, LM5
 [N--D---] FOP.MOV R32, C0
 [N--D---] FOP.MOV R33, C0
-[N--D--s]   MOV.LD.LM.B32 R19, LM5
+[N--D--s]   MOV.LD.LM.B32 R19, LM4
 [N--D---] FOP.MOV R34, C0
 [N--D--o]   MOV.LD.LM.B32 R0, LM6
 [N--D---] FOP.MOV R35, C0
