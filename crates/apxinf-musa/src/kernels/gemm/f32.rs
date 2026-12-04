@@ -214,32 +214,4 @@ mod tests {
         let wrong = upload_f32(&ctx, &values(k * cols, 0x0b0b_5678), &[cols, k]);
         assert!(matmul_f32_into(&ctx, &a_device, &wrong, &out).is_err());
     }
-
-    /// Pins the reason π0-FAST's prepared plan runs this GEMM eagerly: muBLAS's
-    /// FP32 path rejects stream capture on this stack, and the failure leaves
-    /// the stream invalidated. If a future stack starts capturing it, the
-    /// assertion below points at the split that can then be collapsed.
-    #[test]
-    #[ignore = "needs a MUSA device"]
-    fn fp32_gemm_is_not_stream_capturable() {
-        let ctx = std::sync::Arc::new(MusaContext::new(0).expect("MUSA device 0"));
-        let (rows, k, cols) = (512usize, 1152usize, 1152usize);
-        let a = upload_f32(&ctx, &values(rows * k, 0x0a0a_1234), &[rows, k]);
-        let weight = upload_f32(&ctx, &values(k * cols, 0x0b0b_5678), &[k, cols]);
-        let out_buffer =
-            MusaBuffer::alloc_zeros(rows * cols * 4, ctx.device_id()).expect("allocate output");
-        let out = out_buffer
-            .as_tensor(Shape::new(vec![rows, cols]), DType::F32)
-            .expect("view output as f32");
-        let probe = |ctx: &MusaContext| matmul_f32_into(ctx, &a, &weight, &out);
-        probe(&ctx).expect("warm");
-        ctx.synchronize().expect("sync");
-        match crate::capture(std::sync::Arc::clone(&ctx), || probe(&ctx)) {
-            Ok(_) => panic!(
-                "FP32 muBLAS GEMM is capturable now; the π0-FAST plan can capture the whole \
-                 traversal instead of running the projection eagerly"
-            ),
-            Err(error) => println!("FP32 GEMM capture rejected as expected: {error}"),
-        }
-    }
 }

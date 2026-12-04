@@ -331,8 +331,12 @@ def check_checkpoint_config(checkpoint: str, views: int, steps: int) -> None:
     assert config.get("type") == "pi0_fast", config.get("type")
     assert config.get("paligemma_variant") == "gemma_2b", config.get("paligemma_variant")
     assert config.get("image_resolution") == [IMAGE_SIZE, IMAGE_SIZE], config.get("image_resolution")
+    features = config.get("input_features")
+    if not features:
+        print("note: config.json has no input_features, skipping the view count check", flush=True)
+        return
     visuals = [
-        name for name, feature in config["input_features"].items() if feature.get("type") == "VISUAL"
+        name for name, feature in features.items() if feature.get("type") == "VISUAL"
     ]
     empty = int(config.get("empty_cameras", 0))
     assert len(visuals) - empty == views, (len(visuals), empty, views)
@@ -352,6 +356,11 @@ def main() -> None:
         choices=["recompute", "cache"],
         default="recompute",
         help="recompute the prefix each step (independent) or run the port's KV-cache decode",
+    )
+    parser.add_argument(
+        "--no-sha256",
+        action="store_true",
+        help="skip the (slow) checkpoint hash when the output is only a quick look",
     )
     parser.add_argument("--out", default="pi0fast_torch_reference.json")
     parser.add_argument(
@@ -378,7 +387,6 @@ def main() -> None:
     document = {
         "source": "transformers PaliGemma eager, FP32 patch embed + BF16 encoder, MUSA",
         "checkpoint": str(checkpoint_file(args.checkpoint)),
-        "checkpoint_sha256": checkpoint_sha256(args.checkpoint),
         "command": " ".join(sys.argv),
         "steps": args.steps,
         "input": {
@@ -392,6 +400,8 @@ def main() -> None:
         },
         "tokens": tokens,
     }
+    if not args.no_sha256:
+        document["checkpoint_sha256"] = checkpoint_sha256(args.checkpoint)
     with open(args.out, "w") as handle:
         json.dump(document, handle, indent=1)
     print(json.dumps(tokens))

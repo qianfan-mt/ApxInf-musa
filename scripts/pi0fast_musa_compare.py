@@ -5,6 +5,9 @@ The reference JSON comes from `scripts/pi0fast_torch_reference.py`; this builds
 the same observation (the two views the caller supplies, NHWC) and runs
 `infer_action_tokens_rgb`, then compares the prefix of the decoded stream token
 by token. It needs the `apxinf_py` wheel on the machine that owns the M1000.
+The two streams fork at step 146 of the checked-in frame (the reference itself
+is undecidable there); pass `--expect-fork 146 --compare-tokens 256` to accept
+that fork as known.
 """
 
 from __future__ import annotations
@@ -39,6 +42,12 @@ def main() -> int:
     # different ids -- so compare before the fork and still report where it
     # lands.
     parser.add_argument("--compare-tokens", type=int, default=128)
+    parser.add_argument(
+        "--expect-fork",
+        type=int,
+        default=None,
+        help="accept a first divergence at this step as the known BF16 fork",
+    )
     args = parser.parse_args()
 
     with open(args.reference) as handle:
@@ -63,6 +72,19 @@ def main() -> int:
     print("musa     :", actual[:compared])
     fork = next((index for index in range(steps) if expected[index] != actual[index]), None)
     print(f"first divergence: step {fork}" if fork is not None else "no divergence")
+    if args.expect_fork is not None:
+        if fork is None and decoded.size >= compared:
+            print(f"MATCH: {compared} compared tokens; no divergence")
+            return 0
+        if fork == args.expect_fork:
+            print(f"MATCH: {compared} compared tokens; known fork at step {fork} as expected")
+            return 0
+        got = "no divergence" if fork is None else f"step {fork}"
+        print(
+            f"MISMATCH: expected the first divergence at step {args.expect_fork}, "
+            f"got {got} (decoded {decoded.size} of {compared})"
+        )
+        return 1
     mismatches = [
         (index, want, got)
         for index, (want, got) in enumerate(zip(expected[:compared], actual[:compared]))

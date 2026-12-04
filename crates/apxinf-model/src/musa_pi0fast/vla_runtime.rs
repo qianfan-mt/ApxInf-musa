@@ -194,6 +194,12 @@ impl VlaRuntime for Pi0FastVlaRuntime {
             "π0-FAST does not implement prepared/captured execution yet".into(),
         ))
     }
+
+    /// Every request takes the eager traversal; there is no graph to fall back
+    /// from, so report that path rather than the trait's "runtime-managed".
+    fn execution_mode(&self) -> &'static str {
+        "eager"
+    }
 }
 
 /// Where this load's tactic store lives; `Some("")` means no disk caching.

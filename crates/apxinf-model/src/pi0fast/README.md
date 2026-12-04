@@ -13,7 +13,8 @@ accelerator only through model-neutral kernels; nothing here is shared with
 E4M3 with `precision="fp8"`; see [Precisions](#precisions).
 
 The MUSA port is a separate copy in `../musa_pi0fast/`. It is BF16 only (no FP8
-operator path on that backend) and implements prepared/captured execution; see
+operator path on that backend) and has no prepared or captured execution,
+matching this CUDA family; see
 [the MUSA backend document](../../../doc/musa-backend.md).
 
 ## Checkpoint

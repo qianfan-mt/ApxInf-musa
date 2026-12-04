@@ -265,10 +265,6 @@ impl Pi0FastConfig {
         Ok(columns)
     }
 
-    pub fn max_prefix_len(&self) -> usize {
-        self.patch_tokens() + self.max_token_len + 1
-    }
-
     pub fn validate(&self) -> Result<()> {
         if self.action_dim == 0 || self.action_dim > self.max_action_dim {
             return Err(Error::Other(format!(

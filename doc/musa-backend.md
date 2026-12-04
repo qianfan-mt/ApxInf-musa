@@ -51,7 +51,10 @@ emits the FAST terminator, so the stop rows use the stream's own ids:
 
 These were taken with an ad-hoc same-process harness, so read them with
 [the benchmark caveats](#measuring-a-change) below; the eager path has not
-changed since.
+changed since. The 40-token prompt is the frame the graph and eager runs shared,
+not the policy's real prompt: the policy's `Task: …, State: …` prompts run
+133–149 tokens. At 140 tokens the prefix-only path is 0.417 s p50 of 20 on the
+same harness; the difference from the 40-token row is prefill rows, not decode.
 
 An idle decode step is about 52.5 ms, and most of that is the 18-layer GEMMs,
 not attention: the attention loop stops at the valid KV length, so a step at
