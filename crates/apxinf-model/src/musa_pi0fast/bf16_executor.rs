@@ -250,9 +250,9 @@ pub fn vision_patch_projection_f32(
 
 /// The FP32 position/bias epilogue, separate from the muBLAS GEMM above.
 ///
-/// The split exists because muBLAS's FP32 GEMM is not stream-capturable on this
-/// stack, so a caller that wants to capture a region has to end it before this
-/// kernel -- which is also why the pair stays two functions rather than one.
+/// The GEMM is a plain muBLAS call while this epilogue fuses bias, position and
+/// the BF16 cast into one kernel, so the pair stays two functions rather than
+/// one.
 pub fn vision_patch_position_f32_bf16(
     ctx: &Context,
     weights: &VisionPatchEmbeddingF32,

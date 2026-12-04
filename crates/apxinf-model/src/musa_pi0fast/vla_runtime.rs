@@ -219,7 +219,7 @@ fn tuning_paths(
     }
 }
 
-/// Install the tactic database before any weight is prepared or captured.
+/// Install the tactic database before any weight is loaded.
 ///
 /// A missing database is not an error: every shape then keeps its safe
 /// inference default instead of failing the load on a machine that has never

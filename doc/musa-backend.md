@@ -43,7 +43,7 @@ Measured on M1000 (mp_22), π0-FAST BF16, 2 views, 40-token prompt, through the
 Python binding's policy entry point on a random frame. A random frame never
 emits the FAST terminator, so the stop rows use the stream's own ids:
 
-| | eager |
+| measurement | eager |
 |---|---|
 | `stop_token` on the 1st id (prefix only), p50 of 20 | 0.392 s |
 | `stop_token` on the 8th id, p50 of 20 | 0.75 s |
@@ -51,8 +51,8 @@ emits the FAST terminator, so the stop rows use the stream's own ids:
 
 These were taken with an ad-hoc same-process harness, so read them with
 [the benchmark caveats](#measuring-a-change) below; the eager path has not
-changed since. The 40-token prompt is the frame the graph and eager runs shared,
-not the policy's real prompt: the policy's `Task: …, State: …` prompts run
+changed since. The 40-token prompt is the benchmark's fixed frame, not the
+policy's real prompt: the policy's `Task: …, State: …` prompts run
 133–149 tokens. At 140 tokens the prefix-only path is 0.417 s p50 of 20 on the
 same harness; the difference from the 40-token row is prefill rows, not decode.
 

@@ -279,9 +279,9 @@ impl Pi0FastBf16Runtime {
 
     /// The FP32 patch GEMM on its own.
     ///
-    /// Separate from [`Self::finish_images`] because muBLAS's FP32 GEMM refuses
-    /// stream capture on this stack; the split keeps that constraint local to
-    /// this function instead of the whole image path.
+    /// Separate from [`Self::finish_images`] because the projection is a plain
+    /// FP32 muBLAS GEMM while the epilogue fuses bias, position and the cast to
+    /// BF16; the two calls keep that dtype boundary explicit.
     pub(super) fn image_projection(&self, patches: &Tensor) -> Result<Tensor> {
         super::bf16_executor::vision_patch_projection_f32(
             self.ctx(),

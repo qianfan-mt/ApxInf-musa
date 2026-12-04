@@ -76,7 +76,7 @@ def main() -> int:
         if fork is None and decoded.size >= compared:
             print(f"MATCH: {compared} compared tokens; no divergence")
             return 0
-        if fork == args.expect_fork:
+        if fork == args.expect_fork and decoded.size >= compared:
             print(f"MATCH: {compared} compared tokens; known fork at step {fork} as expected")
             return 0
         got = "no divergence" if fork is None else f"step {fork}"

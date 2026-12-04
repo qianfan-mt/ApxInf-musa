@@ -25,13 +25,14 @@ The two are mathematically identical, but their BF16 reduction orders can pick
 different ids once a near-tied argmax comes up, so the cached stream is what
 isolates "cache vs recompute" from "port vs torch".
 
-The output records the checkpoint path, its SHA-256 and the exact command, and
-the script asserts that its hand-built PaliGemma config agrees with the
-checkpoint's LeRobot `config.json` on the fields that file declares.
+The output records the checkpoint path, the exact command and (unless
+`--no-sha256`) the checkpoint's SHA-256, and the script asserts that its
+hand-built PaliGemma config agrees with the checkpoint's LeRobot `config.json`
+on the fields that file declares.
 
 Usage: `python scripts/pi0fast_torch_reference.py [--steps N] [--decode cache]
-[--out FILE]`. Needs torch (a MUSA build works on M1000), transformers and
-safetensors.
+[--no-sha256] [--out FILE]`. Needs torch (a MUSA build works on M1000),
+transformers and safetensors.
 """
 
 from __future__ import annotations
