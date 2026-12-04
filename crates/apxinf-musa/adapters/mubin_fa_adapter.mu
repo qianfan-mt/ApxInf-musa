@@ -426,17 +426,9 @@ extern "C" const char* apxinf_musa_fa_d256_last_error(void) { return error_buffe
 // `apxinf_musa_fa_d256_last_error()` names the reason. Nothing here falls back
 // to another variant: a caller that asked for split-KV and got the general
 // kernel would be slower with no way to tell.
-//
-// `apxinf_musa_fa_d256_len` is the same launch with the valid KV length read
-// from a caller-owned device word instead of the cached one. A recorded launch
-// bakes its pointers, so an autoregressive step captured once and replayed at a
-// growing KV length needs that length to come from memory the caller updates;
-// `key_tokens` then only names the cache entry that holds `cu_seqlens_q` and
-// must be the capacity handed to the kernel. The caller must have run the same
-// `(tokens, key_tokens)` eagerly first, like any other capture.
-static int launch_fa_d256(const void* q, const void* k, const void* v, void* out,
-                          int32_t tokens, int32_t capacity, int32_t key_tokens,
-                          int32_t variant, void* stream, int32_t* seqused_k) {
+extern "C" int apxinf_musa_fa_d256(const void* q, const void* k, const void* v, void* out,
+                                  int32_t tokens, int32_t capacity, int32_t key_tokens,
+                                  int32_t variant, void* stream) {
   if (q == nullptr || k == nullptr || v == nullptr || out == nullptr) {
     set_error("the attention operands must not be null");
     return -1;
@@ -504,7 +496,7 @@ static int launch_fa_d256(const void* q, const void* k, const void* v, void* out
   auto primary_rp = robust(primary, primary_bytes), q_rp = robust(q, q_bytes);
   auto k_rp = robust(k, kv_bytes), v_rp = robust(v, kv_bytes);
   auto cq_rp = robust(metadata, 2 * sizeof(int32_t));
-  auto uk_rp = robust(seqused_k ? seqused_k : metadata + 2, sizeof(int32_t));
+  auto uk_rp = robust(metadata + 2, sizeof(int32_t));
   int32_t max_seqlen_q = tokens, kv_capacity = capacity;
   int32_t heads = kHeads, kv_heads = 1;
   // The assembly exponentiates with exp2, so the scale arrives pre-multiplied by
@@ -537,23 +529,4 @@ static int launch_fa_d256(const void* q, const void* k, const void* v, void* out
     }
   }
   return 0;
-}
-
-extern "C" int apxinf_musa_fa_d256(const void* q, const void* k, const void* v, void* out,
-                                    int32_t tokens, int32_t capacity, int32_t key_tokens,
-                                    int32_t variant, void* stream) {
-  return launch_fa_d256(q, k, v, out, tokens, capacity, key_tokens, variant, stream, nullptr);
-}
-
-extern "C" int apxinf_musa_fa_d256_len(const void* q, const void* k, const void* v, void* out,
-                                       int32_t tokens, int32_t capacity,
-                                       const int32_t* key_tokens_device, int32_t variant,
-                                       void* stream) {
-  if (key_tokens_device == nullptr) {
-    set_error("the attention key length must not be null");
-    return -1;
-  }
-  // `capacity` names the metadata entry; its own `seqused_k` word is unused.
-  return launch_fa_d256(q, k, v, out, tokens, capacity, capacity, variant, stream,
-                        const_cast<int32_t*>(key_tokens_device));
 }

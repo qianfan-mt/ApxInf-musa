@@ -215,14 +215,13 @@ mod tests {
         assert!(matmul_f32_into(&ctx, &a_device, &wrong, &out).is_err());
     }
 
-    /// Pins the capability π0-FAST's prepared plan relies on: on MUSA 5.2 the
-    /// muBLAS FP32 path can be stream-captured, and a replay reproduces the
-    /// direct product. (5.1 rejected this capture with `MUSA error 901`.)
+    /// Pins the reason π0-FAST's prepared plan runs this GEMM eagerly: muBLAS's
+    /// FP32 path rejects stream capture on this stack, and the failure leaves
+    /// the stream invalidated. If a future stack starts capturing it, the
+    /// assertion below points at the split that can then be collapsed.
     #[test]
     #[ignore = "needs a MUSA device"]
-    fn fp32_gemm_is_stream_capturable() {
-        use apxinf_core::Graph;
-
+    fn fp32_gemm_is_not_stream_capturable() {
         let ctx = std::sync::Arc::new(MusaContext::new(0).expect("MUSA device 0"));
         let (rows, k, cols) = (512usize, 1152usize, 1152usize);
         let a = upload_f32(&ctx, &values(rows * k, 0x0a0a_1234), &[rows, k]);
@@ -235,19 +234,12 @@ mod tests {
         let probe = |ctx: &MusaContext| matmul_f32_into(ctx, &a, &weight, &out);
         probe(&ctx).expect("warm");
         ctx.synchronize().expect("sync");
-        let expected = read_f32(&out);
-
-        out_buffer
-            .copy_from_host(&vec![0u8; rows * cols * 4])
-            .expect("zero the output");
-        let graph = crate::capture(std::sync::Arc::clone(&ctx), || probe(&ctx))
-            .expect("FP32 muBLAS GEMM should be stream-capturable on MUSA 5.2");
-        graph.replay().expect("replay the recorded GEMM");
-        ctx.synchronize().expect("sync");
-
-        let replayed = read_f32(&out);
-        let error = relative_l2(&replayed, &expected);
-        println!("  replayed matmul_f32 relative L2: {error:.3e}");
-        assert!(error <= 1e-5, "replayed relative L2 {error:.3e} > 1e-5");
+        match crate::capture(std::sync::Arc::clone(&ctx), || probe(&ctx)) {
+            Ok(_) => panic!(
+                "FP32 muBLAS GEMM is capturable now; the π0-FAST plan can capture the whole \
+                 traversal instead of running the projection eagerly"
+            ),
+            Err(error) => println!("FP32 GEMM capture rejected as expected: {error}"),
+        }
     }
 }

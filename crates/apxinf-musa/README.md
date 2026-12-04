@@ -14,7 +14,7 @@ Installing the MUSA driver and SDK on an M1000 is covered by Moore Threads'
 | Native kernel facades and W8A8 GEMM | in place |
 | Typed-operator facade (`ops`) | in place |
 | PI0.5 BF16 port | in place (`crates/apxinf-model/src/musa_pi05/`) |
-| π0-FAST BF16 port | in place (`crates/apxinf-model/src/musa_pi0fast/`): prepared/captured prefix + decode, eager stop-token path |
+| π0-FAST BF16 port | in place (`crates/apxinf-model/src/musa_pi0fast/`): eager traversal only, matching CUDA's `pi0fast` |
 | PI0.5 INT8 (W8A8) routes | in place: `int8_dynamic` and `int8_dynamic_no_encode`, fused GeGLU quantization, NN/NT decode images |
 | PI0.5 FP8 (static E4M3) route | in place on mp_31: muDNN FP8 MatMul, calibration and `uniform:<scale>` bring-up; mp_22 reports the gap |
 | Fixed-shape preparation and capture | in place: per-stream vendor handles, same-stream warm-up, per-session shape coverage |

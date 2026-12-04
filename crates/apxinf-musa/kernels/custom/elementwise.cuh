@@ -348,6 +348,11 @@ __global__ void add_position_f32_bf16_kernel(const float* projection,
 // comparison: `(ordered(value) << 32) | index`, maxed as u64. That reduction
 // runs in shared memory rather than through a u64 shuffle, because the MUSA
 // shuffle intrinsics this backend uses elsewhere are 32-bit.
+//
+// `torch.argmax` instead takes the first maximum, so an exact BF16 tie can
+// resolve differently here than in the PyTorch reference. The recorded
+// π0-FAST stream does tie once and the two rules agree there; see
+// `doc/musa-backend.md`.
 __global__ void argmax_remap_bf16_kernel(const __mt_bfloat16* logits, int n,
                                          const int* remap, int* out) {
   const int tid = threadIdx.x;

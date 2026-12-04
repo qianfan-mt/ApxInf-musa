@@ -189,111 +189,6 @@ pub fn apply_q_write_kv_bf16_into(
     v_cache: &Tensor,
     output_offset: usize,
 ) -> Result<()> {
-    let tokens =
-        require_cache_write(ctx, qkv, bias, q, q_heads, kv_heads, head_dim, k_cache, v_cache)?;
-    for (name, cache) in [("k_cache", k_cache), ("v_cache", v_cache)] {
-        let rows = cache.shape().dims()[0];
-        let end = output_offset.checked_add(tokens);
-        if end.is_none_or(|end| end > rows) {
-            return Err(Error::Other(format!(
-                "MUSA rope cache write needs {tokens} rows at offset {output_offset} in {name}, which holds {rows}"
-            )));
-        }
-    }
-    launch_rope(
-        ctx,
-        qkv,
-        bias,
-        q,
-        k_cache,
-        v_cache,
-        tokens,
-        q_heads,
-        kv_heads,
-        head_dim,
-        theta,
-        position_offset,
-        output_offset,
-    )
-}
-
-/// [`apply_q_write_kv_bf16_into`] with the row read from device memory.
-///
-/// Both the position and the output row are `*row + row_bias`. A captured
-/// launch bakes its scalar arguments, so an autoregressive loop that writes one
-/// KV row per step needs the row to come from memory its graph can update
-/// between replays; this is that form, and `tokens == 1` is the only shape it
-/// accepts because the cache bounds cannot be checked on the host. The caller
-/// owns the invariant that `*row + row_bias` is a valid row of both caches.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_q_write_kv_bf16_cached_row_into(
-    ctx: &MusaContext,
-    qkv: &Tensor,
-    bias: Option<&Tensor>,
-    q: &mut Tensor,
-    q_heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    theta: f32,
-    row: &Tensor,
-    row_bias: usize,
-    k_cache: &Tensor,
-    v_cache: &Tensor,
-) -> Result<()> {
-    let tokens =
-        require_cache_write(ctx, qkv, bias, q, q_heads, kv_heads, head_dim, k_cache, v_cache)?;
-    if tokens != 1 {
-        return Err(Error::Other(format!(
-            "MUSA rope cached-row write takes one token, got {tokens}"
-        )));
-    }
-    let expected = apxinf_core::Device::Musa(ctx.device_id());
-    if row.dtype() != DType::I32 || row.device() != expected || row.numel() != 1 {
-        return Err(Error::Other(format!(
-            "MUSA rope cached-row write expects a one-element I32 row on {expected}, got {} {:?} on {}",
-            row.dtype(),
-            row.shape().dims(),
-            row.device()
-        )));
-    }
-    let row_bias = checked_i32("rope", "row_bias", row_bias)?;
-    // SAFETY: the same buffers `launch_rope` takes, plus `row`, which was
-    // checked to be a one-element I32 tensor on this device.
-    unsafe {
-        check_native(
-            ffi::custom::apxinf_musa_qkv_rope_bf16_cached_row(
-                tensor_ptr(qkv)?,
-                optional_tensor_ptr(bias)?,
-                tensor_ptr(q)?,
-                tensor_ptr(k_cache)?,
-                tensor_ptr(v_cache)?,
-                1,
-                checked_i32("rope", "q_heads", q_heads)?,
-                checked_i32("rope", "kv_heads", kv_heads)?,
-                checked_i32("rope", "head_dim", head_dim)?,
-                theta,
-                tensor_ptr(row)?.cast::<i32>(),
-                row_bias,
-                ctx.stream().handle(),
-            ),
-            "rope",
-        )
-    }
-}
-
-/// The checks shared by the two cache-write entry points: the packed
-/// projection, the single KV head, the two caches' layout, and `q`.
-fn require_cache_write(
-    ctx: &MusaContext,
-    qkv: &Tensor,
-    bias: Option<&Tensor>,
-    q: &Tensor,
-    q_heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    k_cache: &Tensor,
-    v_cache: &Tensor,
-) -> Result<usize> {
     let tokens = require_packed_qkv(ctx, qkv, bias, q_heads, kv_heads, head_dim)?;
     if kv_heads != 1 {
         return Err(Error::Other(format!(
@@ -319,9 +214,30 @@ fn require_cache_write(
                 cache.device()
             )));
         }
+        let rows = dims[0];
+        let end = output_offset.checked_add(tokens);
+        if end.is_none_or(|end| end > rows) {
+            return Err(Error::Other(format!(
+                "MUSA rope cache write needs {tokens} rows at offset {output_offset} in {name}, which holds {rows}"
+            )));
+        }
     }
     require_output_tensor(ctx, q, &[tokens, q_heads, head_dim], "rope", "q")?;
-    Ok(tokens)
+    launch_rope(
+        ctx,
+        qkv,
+        bias,
+        q,
+        k_cache,
+        v_cache,
+        tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        theta,
+        position_offset,
+        output_offset,
+    )
 }
 
 /// The launch, split by whether this build has a MUSA toolkit.

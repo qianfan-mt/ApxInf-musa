@@ -104,25 +104,6 @@ fn split_qkv_rope(
     Ok((query, key, value))
 }
 
-/// Where one cached decode step takes its position from.
-///
-/// The position is both the token's RoPE angle and the KV cache row it is
-/// written to. An eager step knows it on the host; a step recorded as a graph
-/// does not, because a replay keeps the launch arguments it was recorded with,
-/// so that one reads a row counter the graph advances on the device, and the
-/// attention reads the valid cache length from a device word the same way.
-#[derive(Clone)]
-pub enum DecodePosition {
-    Host(usize),
-    Device {
-        row: Tensor,
-        /// `*row + row_bias` is the cache row.
-        row_bias: usize,
-        /// The number of valid KV rows the attention reads.
-        kv_len: Tensor,
-    },
-}
-
 #[allow(clippy::too_many_arguments)]
 fn split_qkv_rope_into_cache(
     ctx: &Context,
@@ -132,9 +113,10 @@ fn split_qkv_rope_into_cache(
     kv_heads: usize,
     head_dim: usize,
     theta: f32,
-    position: &DecodePosition,
+    position_offset: usize,
     key_cache: &Tensor,
     value_cache: &Tensor,
+    output_offset: usize,
 ) -> Result<Tensor> {
     let tokens =
         qkv.shape().dims().first().copied().ok_or_else(|| {
@@ -142,47 +124,25 @@ fn split_qkv_rope_into_cache(
         })?;
     let mut query =
         ctx.allocate_output(Shape::new(vec![tokens, q_heads, head_dim]), qkv.dtype())?;
-    match position {
-        DecodePosition::Host(offset) => {
-            let mut key = key_cache.clone();
-            let mut value = value_cache.clone();
-            ops::rope(
-                ctx,
-                ops::RopeArgs {
-                    semantic: ops::RopeSemantic::SplitQkvRope,
-                    qkv,
-                    bias,
-                    q: &mut query,
-                    k: &mut key,
-                    v: &mut value,
-                    q_heads,
-                    kv_heads,
-                    head_dim,
-                    theta,
-                    position_offset: *offset,
-                    kv_output_offset: *offset,
-                },
-            )?;
-        }
-        DecodePosition::Device { row, row_bias, .. } => {
-            // The eager form validates the cache row on the host; here the row
-            // is only known on the device, so the plan owns that invariant.
-            apxinf_musa::kernels::rope::apply_q_write_kv_bf16_cached_row_into(
-                ctx,
-                qkv,
-                bias,
-                &mut query,
-                q_heads,
-                kv_heads,
-                head_dim,
-                theta,
-                row,
-                *row_bias,
-                key_cache,
-                value_cache,
-            )?;
-        }
-    }
+    let mut key = key_cache.clone();
+    let mut value = value_cache.clone();
+    ops::rope(
+        ctx,
+        ops::RopeArgs {
+            semantic: ops::RopeSemantic::SplitQkvRope,
+            qkv,
+            bias,
+            q: &mut query,
+            k: &mut key,
+            v: &mut value,
+            q_heads,
+            kv_heads,
+            head_dim,
+            theta,
+            position_offset,
+            kv_output_offset: output_offset,
+        },
+    )?;
     Ok(query)
 }
 
@@ -227,7 +187,7 @@ pub fn language_layer_bf16(
         position_offset,
     )?;
     let tokens = input.shape().dims()[0];
-    let attention = super::attention_mqa(ctx, &query, &key, &value, super::KeyLength::Host(tokens))?
+    let attention = super::attention_mqa(ctx, &query, &key, &value, tokens)?
         .reshape(vec![tokens, config.num_heads * config.head_dim])?;
     let projected = plain_gemm(ctx, &attention, &weights.output.weight)?;
     let mut residual = ctx.allocate_output(projected.shape().clone(), DType::BF16)?;
@@ -271,11 +231,10 @@ pub fn language_layer_bf16(
 /// that split matters numerically: doing the projection in BF16 changes the
 /// autoregressive action tokens. On this backend the projection is one muBLAS
 /// FP32 GEMM and the epilogue one custom kernel.
-pub fn vision_patch_embed_f32_bf16(
+pub fn vision_patch_projection_f32(
     ctx: &Context,
     weights: &VisionPatchEmbeddingF32,
     patches: &Tensor,
-    patches_per_view: usize,
 ) -> Result<Tensor> {
     let dims = patches.shape().dims();
     let weight_dims = weights.weight.shape().dims();
@@ -286,13 +245,37 @@ pub fn vision_patch_embed_f32_bf16(
     }
     let projection = ctx.allocate_output(Shape::new(vec![dims[0], weight_dims[1]]), DType::F32)?;
     ops::matmul_f32(ctx, patches, &weights.weight, &projection)?;
+    Ok(projection)
+}
+
+/// The FP32 position/bias epilogue, separate from the muBLAS GEMM above.
+///
+/// The split exists because muBLAS's FP32 GEMM is not stream-capturable on this
+/// stack, so a caller that wants to capture a region has to end it before this
+/// kernel -- which is also why the pair stays two functions rather than one.
+pub fn vision_patch_position_f32_bf16(
+    ctx: &Context,
+    weights: &VisionPatchEmbeddingF32,
+    projection: &Tensor,
+    patches_per_view: usize,
+) -> Result<Tensor> {
     ops::add_position_f32_bf16(
         ctx,
-        &projection,
+        projection,
         weights.bias.as_ref(),
         &weights.position,
         patches_per_view,
     )
+}
+
+pub fn vision_patch_embed_f32_bf16(
+    ctx: &Context,
+    weights: &VisionPatchEmbeddingF32,
+    patches: &Tensor,
+    patches_per_view: usize,
+) -> Result<Tensor> {
+    let projection = vision_patch_projection_f32(ctx, weights, patches)?;
+    vision_patch_position_f32_bf16(ctx, weights, &projection, patches_per_view)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -372,7 +355,7 @@ pub fn language_layer_cached_decode_bf16(
     input: &Tensor,
     key_cache: &Tensor,
     value_cache: &Tensor,
-    position: &DecodePosition,
+    position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
 ) -> Result<Tensor> {
@@ -391,18 +374,13 @@ pub fn language_layer_cached_decode_bf16(
         config.num_kv_heads,
         config.head_dim,
         rope_theta,
-        position,
+        position_offset,
         key_cache,
         value_cache,
+        position_offset,
     )?;
-    // The row written above is the last valid one, so the host form attends
-    // over `offset + tokens` rows.
-    let key_length = match position {
-        DecodePosition::Host(offset) => super::KeyLength::Host(offset + tokens),
-        DecodePosition::Device { kv_len, .. } => super::KeyLength::Device(kv_len.clone()),
-    };
     let attention =
-        super::attention_mqa(ctx, &q, key_cache, value_cache, key_length)?
+        super::attention_mqa(ctx, &q, key_cache, value_cache, position_offset + tokens)?
             .reshape(vec![tokens, config.num_heads * config.head_dim])?;
     let projected = plain_gemm(ctx, &attention, &weights.output.weight)?;
     let mut residual = ctx.allocate_output(projected.shape().clone(), DType::BF16)?;

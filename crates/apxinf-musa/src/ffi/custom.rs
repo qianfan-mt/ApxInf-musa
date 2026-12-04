@@ -900,46 +900,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> musaError_t;
 
-    /// The cache-write form of `apxinf_musa_qkv_rope_bf16` whose position and
-    /// output row are both `*row + row_bias`, read from device memory at
-    /// launch time. `row` is a one-element int32 device tensor.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apxinf_musa_qkv_rope_bf16_cached_row(
-        qkv: *const c_void,
-        bias: *const c_void,
-        q: *mut c_void,
-        k: *mut c_void,
-        v: *mut c_void,
-        tokens: i32,
-        q_heads: i32,
-        kv_heads: i32,
-        head_dim: i32,
-        theta: f32,
-        row: *const i32,
-        row_bias: i32,
-        stream: *mut c_void,
-    ) -> musaError_t;
-
-    /// Write two int32 device words (`first`, `second`) with one thread.
-    pub fn apxinf_musa_i32_set2(
-        first: *mut c_void,
-        first_value: i32,
-        second: *mut c_void,
-        second_value: i32,
-        stream: *mut c_void,
-    ) -> musaError_t;
-
-    /// Append `*slot` to `tokens` at `*step + 1`, advance `*step`, and set
-    /// `*kv_len` to `*step + kv_base`. All four are int32 device words.
-    pub fn apxinf_musa_decode_publish(
-        slot: *const c_void,
-        tokens: *mut c_void,
-        step: *mut c_void,
-        kv_len: *mut c_void,
-        kv_base: i32,
-        stream: *mut c_void,
-    ) -> musaError_t;
-
     /// Apply half-split 2-D vision RoPE to `[tokens, heads, head_dim]`.
     /// Positions is a device `[tokens, 2]` uint32 buffer; the first and second
     /// rotary-pair halves select its height and width columns respectively.

@@ -9,23 +9,20 @@
 //!     --test pi0fast_musa -- --ignored --nocapture
 //! ```
 //!
-//! What they pin down is the prepared plan: the review of the original port
-//! asked for a fixed-shape path that is compared against the eager traversal
-//! before anyone times it, and that is exactly `prepared_graph_matches_...`
-//! below. `prepared_plan_reads_new_inputs` then checks the other half of the
-//! contract -- a plan owns its buffers, so a second request must overwrite
-//! them rather than replay the first answer. `matches_the_torch_eager_reference`
-//! closes the review's other accuracy question by comparing the port's stream
-//! with a PyTorch PaliGemma eager reference recorded by
-//! `scripts/pi0fast_torch_reference.py`.
+//! What they pin down is the eager traversal, which is the only decode path
+//! this port has: `matches_the_torch_eager_reference` compares its stream with a
+//! PyTorch PaliGemma eager reference recorded by
+//! `scripts/pi0fast_torch_reference.py`, `eager_run_reads_new_inputs` checks
+//! that a second request's pixels replace the first answer, and
+//! `stop_token_ends_the_decode_early` pins the terminator behaviour.
 
 use std::path::PathBuf;
 
 use apxinf_core::{Device, RngKey, Tensor};
 use apxinf_model::auto::{AutoModel, LoadOptions, LoadedModel};
 use apxinf_model::vla::{
-    ExecutionMode, ExecutionPolicy, InitialLatent, Observation, PreparationStatus, VlaContract,
-    VlaMetadata, VlaRequest, VlaRuntime, VisionObservation,
+    InitialLatent, Observation, VlaContract, VlaMetadata, VlaRequest, VlaRuntime,
+    VisionObservation,
 };
 
 fn load() -> Box<dyn VlaRuntime> {
@@ -106,115 +103,70 @@ fn reference_observation(contract: &VlaContract) -> Observation {
     observation
 }
 
-/// Tokens the PyTorch-eager PaliGemma reference decodes for
-/// [`reference_observation`]:
+/// The PyTorch-eager PaliGemma reference's stream for [`reference_observation`],
+/// recorded whole:
 ///
 /// ```text
 /// python scripts/pi0fast_torch_reference.py --checkpoint <ckpt> \
-///   --steps 32 --image pattern --prompt smoke --attn eager
+///   --steps 256 --image pattern --prompt smoke --attn eager
 /// ```
 ///
 /// The reference is `transformers`' PaliGemma with the SigLIP patch projection
-/// at FP32 and the tower, projector and Gemma stack at the checkpoint's BF16.
-/// It runs the same two-view prefix, pruned action-token window and greedy
-/// loop, and resolves BF16 ties on the higher column index, the port's argmax
-/// rule. With the `smoke` prompt the stream opens with eight action tokens and
-/// then settles on pad, which is where the port lands too.
-const REFERENCE_TOKENS: [u32; 32] = [
-    255020, 255551, 255689, 255560, 255682, 255374, 255077, 255467, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-];
+/// at FP32 from the checkpoint's own tensors and the tower, projector and Gemma
+/// stack at the checkpoint's BF16. It runs the same two-view prefix, pruned
+/// action-token window and greedy loop, with the upstream `torch.argmax` rule
+/// (the first maximum wins a tie). The port keeps the higher index, as the CUDA
+/// kernel does; on this stream the port ties once and both rules land on the
+/// same id, so the comparison is exact.
+const REFERENCE: &str = include_str!("fixtures/pi0fast_reference_smoke.json");
+
+fn reference_tokens() -> Vec<u32> {
+    let document: serde_json::Value =
+        serde_json::from_str(REFERENCE).expect("the reference fixture is JSON");
+    document["tokens"]
+        .as_array()
+        .expect("the reference fixture carries a token array")
+        .iter()
+        .map(|token| token.as_u64().expect("token ids are integers") as u32)
+        .collect()
+}
 
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
 fn matches_the_torch_eager_reference_token_for_token() {
+    // The two sides agree id for id over the first 146 steps of this frame and
+    // then fork: the port attends over its KV cache while the reference
+    // recomputes the prefix, and after ~140 steps of a degenerate pad loop the
+    // reference's top three logits sit within 0.19 of each other, so their BF16
+    // reduction orders decide the argmax. The pinned length stops well before
+    // that fork; the checked-in fixture still carries the whole budget.
+    const COMPARED_TOKENS: usize = 128;
     let runtime = load();
     let contract = runtime.contract();
     let observation = reference_observation(&contract);
+    let reference = reference_tokens();
+    assert_eq!(
+        reference.len(),
+        contract.action_shape[1],
+        "the reference must cover the whole action budget"
+    );
     let decoded = ids(
         &runtime
             .infer_action_tokens(&request(&observation), Some(u32::MAX))
             .expect("π0-FAST inference"),
     );
     assert_eq!(decoded.len(), contract.action_shape[1]);
-    let window = REFERENCE_TOKENS.len();
     assert_eq!(
-        &decoded[..window],
-        REFERENCE_TOKENS.as_slice(),
+        &decoded[..COMPARED_TOKENS],
+        &reference[..COMPARED_TOKENS],
         "the port must decode the PyTorch-eager reference's stream"
     );
-    println!("reference tokens: {:?}", &decoded[..window]);
+    println!("reference tokens: {:?}", &decoded[..12]);
 }
 
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
-fn prepared_graph_matches_the_eager_path_token_for_token() {
-    let runtime = load();
-    let contract = runtime.contract();
-    // The reference prompt: a four-token prompt decodes a run of pad ids whose
-    // near-tied logits are no basis for an exact comparison.
-    let observation = reference_observation(&contract);
-    let spec = observation.inference_spec();
-
-    // The reference is an explicitly eager plan: the implicit plan the public
-    // entry point builds is the path under test, not the reference.
-    let eager_plan = runtime
-        .prepare_with_policy(&spec, ExecutionPolicy::Eager)
-        .expect("π0-FAST eager plan");
-    assert!(
-        matches!(
-            eager_plan.status(),
-            PreparationStatus::Ready {
-                mode: ExecutionMode::Eager,
-                ..
-            }
-        ),
-        "ExecutionPolicy::Eager must produce an eager plan, got {:?}",
-        eager_plan.status()
-    );
-    let eager_ids = ids(
-        &eager_plan
-            .run(&request(&observation))
-            .expect("eager π0-FAST inference")
-            .tensor(),
-    );
-    assert_eq!(eager_ids.len(), contract.action_shape[1]);
-    assert_eq!(
-        &eager_ids[..REFERENCE_TOKENS.len()],
-        REFERENCE_TOKENS.as_slice(),
-        "the eager plan must decode the PyTorch-eager reference's stream"
-    );
-
-    let plan = runtime
-        .prepare_with_policy(&spec, ExecutionPolicy::RequireGraph)
-        .expect("π0-FAST graph capture");
-    assert_eq!(plan.spec(), &spec);
-    assert!(
-        matches!(
-            plan.status(),
-            PreparationStatus::Ready {
-                mode: ExecutionMode::Graph,
-                ..
-            }
-        ),
-        "RequireGraph must produce a captured plan, got {:?}",
-        plan.status()
-    );
-
-    let prepared = plan
-        .run(&request(&observation))
-        .expect("prepared π0-FAST inference");
-    assert_eq!(
-        ids(&prepared.tensor()),
-        eager_ids,
-        "the captured traversal must reproduce the eager tokens exactly"
-    );
-    println!("prepared graph tokens: {:?}", &eager_ids[..eager_ids.len().min(8)]);
-}
-
-#[test]
-#[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
-fn prepared_plan_reads_new_inputs_and_is_repeatable() {
+fn eager_run_reads_new_inputs_and_is_repeatable() {
     let runtime = load();
     let contract = runtime.contract();
     let first_observation = rgb_observation(&contract, true);
@@ -224,41 +176,29 @@ fn prepared_plan_reads_new_inputs_and_is_repeatable() {
         second_observation.inference_spec()
     );
 
-    let plan = runtime
-        .prepare_with_policy(&first_observation.inference_spec(), ExecutionPolicy::PreferGraph)
-        .expect("π0-FAST prepared plan");
-
-    let first = ids(
-        &plan
-            .run(&request(&first_observation))
-            .expect("prepared run")
-            .into_tensor(),
-    );
-    let second = ids(
-        &plan
-            .run(&request(&second_observation))
-            .expect("prepared run")
-            .into_tensor(),
-    );
+    let run = |observation: &Observation| {
+        ids(
+            &runtime
+                .infer_action_tokens(&request(observation), Some(u32::MAX))
+                .expect("π0-FAST inference"),
+        )
+    };
+    let first = run(&first_observation);
+    let second = run(&second_observation);
     assert_ne!(
         first, second,
-        "a captured plan must read the new image bytes, not replay the first answer"
+        "a run must read the new image bytes, not replay the first answer"
     );
-    let repeat = ids(
-        &plan
-            .run(&request(&first_observation))
-            .expect("prepared run")
-            .into_tensor(),
-    );
+    let repeat = run(&first_observation);
     assert_eq!(
         repeat, first,
-        "replaying the same observation must be deterministic"
+        "running the same observation must be deterministic"
     );
 }
 
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
-fn stop_token_ends_the_replayed_decode_early() {
+fn stop_token_ends_the_decode_early() {
     let runtime = load();
     let contract = runtime.contract();
     let observation = reference_observation(&contract);
@@ -268,7 +208,7 @@ fn stop_token_ends_the_replayed_decode_early() {
             .expect("π0-FAST inference"),
     );
     assert_eq!(full.len(), contract.action_shape[1]);
-    // The no-stop entry point shares the plan and must decode the same stream.
+    // The no-stop entry point must decode the same stream.
     assert_eq!(
         ids(
             &runtime
@@ -278,8 +218,6 @@ fn stop_token_ends_the_replayed_decode_early() {
         ),
         full
     );
-    // Both plans reach this through the same implicit graph plan, stop token or
-    // not: one recorded step, replayed until the host reads the terminator.
     let run = |stop| {
         ids(
             &runtime
@@ -287,8 +225,8 @@ fn stop_token_ends_the_replayed_decode_early() {
                 .expect("π0-FAST inference with a stop token"),
         )
     };
-    // First id: the prefix's own sample, before any step is replayed.
+    // First id: the prefix's own sample, before any decode step runs.
     assert_eq!(run(full[0]), vec![full[0]]);
-    // Mid-stream: several replays, then the stream stops on the id.
+    // Mid-stream: several steps, then the stream stops on the id.
     assert_eq!(run(full[7]), full[..8].to_vec());
 }

@@ -11,20 +11,18 @@
 //! `apxinf-musa` has no FP8 operator path, and π0-FAST's precision selection
 //! resolves `auto` to BF16 anyway.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use apxinf_core::{Device, Error, Result, Tensor};
+use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use crate::vla::{
-    Action, ExecutionMode, ExecutionPolicy, InferenceSpec, Observation, PreparationStatus,
-    PreparedInference, VlaContract, VlaRequest, VlaRuntime,
+    Action, ImageLayout, InferenceSpec, Observation, PreparedInference, VisionObservation,
+    VlaContract, VlaRequest, VlaRuntime,
 };
 
-use super::backend::Context as MusaContext;
-use super::prepared::{self, Pi0FastPreparedInference};
+use super::backend::{ops, Context as MusaContext, DeviceBuffer as MusaBuffer};
 use super::{Pi0FastBf16Runtime, Pi0FastConfig, Pi0FastWeights, StaticBf16Pi0FastWeights};
 
 /// Checkpoint directory for a path that may point at the safetensors file.
@@ -42,14 +40,7 @@ pub struct Pi0FastVlaRuntime {
     backend: Arc<MusaContext>,
     config: Arc<Pi0FastConfig>,
     runtime: Arc<Pi0FastBf16Runtime>,
-    /// Implicit fixed-shape plans, most recently used first. A plan's shapes
-    /// include the prompt length, so one plan serves one length; a few are kept
-    /// so alternating prompts do not rebuild on every call.
-    prepared: RefCell<Vec<(InferenceSpec, Pi0FastPreparedInference)>>,
 }
-
-/// How many prompt lengths keep an implicit plan alive.
-const IMPLICIT_PLAN_CAPACITY: usize = 3;
 
 impl Pi0FastVlaRuntime {
     fn patch_shape(&self) -> [usize; 2] {
@@ -60,41 +51,97 @@ impl Pi0FastVlaRuntime {
         ]
     }
 
-    fn run(&self, observation: &Observation, stop_token: Option<u32>) -> Result<Vec<u32>> {
-        self.run_prepared(observation, stop_token)
+    fn device_tokens(&self, tokens: &[u32]) -> Result<MusaBuffer> {
+        // The embedding gather is the `trusted` variant (no device-side range
+        // check, since the decode loop feeds it its own remapped ids), so the
+        // caller's prompt ids are validated here before they leave the host.
+        if let Some(id) = tokens
+            .iter()
+            .copied()
+            .find(|id| *id as usize >= self.config.vocab_size)
+        {
+            return Err(Error::Other(format!(
+                "π0-FAST token id {id} is outside the {}-wide vocabulary",
+                self.config.vocab_size
+            )));
+        }
+        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
+        let buffer = MusaBuffer::alloc(bytes.len(), self.backend.device_id()).map_err(Error::Other)?;
+        buffer.copy_from_host(&bytes).map_err(Error::Other)?;
+        Ok(buffer)
     }
 
-    /// Run the fixed-shape plan for this observation, building it on first use.
+    /// Materialize the observation's camera input as device patches.
     ///
-    /// A `stop_token` changes only how long the host lets the decode go on: the
-    /// plan replays its one recorded step and reads a single id back after each
-    /// replay, so it ends at the terminator like the eager loop while a stop-free
-    /// request still runs the whole budget without a readback. Both take this
-    /// path; the difference is that one reads `n` ids and the other none.
-    fn run_prepared(
-        &self,
-        observation: &Observation,
-        stop_token: Option<u32>,
-    ) -> Result<Vec<u32>> {
-        observation.validate()?;
-        let spec = observation.inference_spec();
-        let mut cache = self.prepared.borrow_mut();
-        let index = match cache.iter().position(|(cached, _)| *cached == spec) {
-            Some(index) => index,
-            None => {
-                let plan = prepared::build(&self.runtime, &spec, ExecutionPolicy::PreferGraph)?;
-                if cache.len() >= IMPLICIT_PLAN_CAPACITY {
-                    cache.pop();
+    /// π0-FAST's patch tensor is FP32 because PaliGemma runs the SigLIP patch
+    /// embedding at FP32 precision; see [`super::VisionPatchEmbeddingF32`].
+    /// Unlike PI0.5, the RGB gather here writes f32 directly rather than
+    /// rounding each pixel to BF16 first.
+    fn device_patches(&self, observation: &Observation) -> Result<Tensor> {
+        match &observation.vision {
+            VisionObservation::Patches(tensor) => {
+                if tensor.dtype() != DType::F32 {
+                    return Err(Error::Other(format!(
+                        "π0-FAST expects FP32 patches, got {}",
+                        tensor.dtype()
+                    )));
                 }
-                cache.insert(0, (spec, plan));
-                0
+                apxinf_musa::transfers::to_device(tensor, self.backend.device_id())
             }
-        };
-        if index != 0 {
-            let entry = cache.remove(index);
-            cache.insert(0, entry);
+            VisionObservation::RgbU8 { bytes, layout } => {
+                let config = &self.config;
+                let mut patches =
+                    apxinf_musa::transfers::to_device(
+                        &Tensor::zeros(self.patch_shape().to_vec(), DType::F32),
+                        self.backend.device_id(),
+                    )?;
+                // Stream-ordered: the gather below launches asynchronously and
+                // reads these bytes after this binding is dropped, so the free
+                // has to queue behind it rather than return the block at once.
+                let images = MusaBuffer::alloc_on(self.backend.as_ref(), bytes.len())
+                    .map_err(Error::Other)?;
+                images.copy_from_host(bytes).map_err(Error::Other)?;
+                let geometry = ops::GatherPatchGeometry {
+                    views: config.effective_views(),
+                    image_size: config.image_size,
+                    patch_size: config.patch_size,
+                    nhwc: matches!(layout, ImageLayout::Nhwc),
+                };
+                ops::gather(
+                    &self.backend,
+                    ops::GatherArgs::rgb_to_patches(&images, &mut patches, geometry),
+                )?;
+                Ok(patches)
+            }
         }
-        cache[0].1.run_tokens(observation, stop_token)
+    }
+
+    /// Validate one Observation and materialize its device patches and tokens.
+    fn device_inputs(&self, observation: &Observation) -> Result<(Tensor, MusaBuffer)> {
+        observation.validate()?;
+        if observation.token_ids.len() > self.config.max_token_len {
+            return Err(Error::Other(format!(
+                "π0-FAST token count {} exceeds maximum {}",
+                observation.token_ids.len(),
+                self.config.max_token_len
+            )));
+        }
+        let patches = self.device_patches(observation)?;
+        let tokens = self.device_tokens(&observation.token_ids)?;
+        Ok((patches, tokens))
+    }
+
+    /// Run the eager traversal: every request, with or without a stop token.
+    ///
+    /// This is the same path `pi0fast::vla_runtime` takes on CUDA, which has no
+    /// recorded/captured execution for π0-FAST. A per-prompt-length plan would
+    /// have to be rebuilt whenever the policy's state string changes length,
+    /// and the graph saved a few milliseconds on a 500 ms request, so the port
+    /// keeps the eager loop rather than carrying that machinery.
+    fn run(&self, observation: &Observation, stop_token: Option<u32>) -> Result<Vec<u32>> {
+        let (patches, tokens) = self.device_inputs(observation)?;
+        self.runtime
+            .infer(&patches, &tokens, observation.token_ids.len(), stop_token)
     }
 
     fn token_tensor(&self, tokens: &[u32]) -> Result<Tensor> {
@@ -141,47 +188,11 @@ impl VlaRuntime for Pi0FastVlaRuntime {
         Ok(tokens.iter().map(|token| *token as f32).collect())
     }
 
-    fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
-        self.prepare_with_policy(spec, ExecutionPolicy::PreferGraph)
-    }
-
-    fn prepare_with_policy(
-        &self,
-        spec: &InferenceSpec,
-        policy: ExecutionPolicy,
-    ) -> Result<Box<dyn PreparedInference>> {
-        Ok(Box::new(prepared::build(&self.runtime, spec, policy)?))
-    }
-
-    fn prepare_for(
-        &self,
-        sample: &VlaRequest<'_>,
-        policy: ExecutionPolicy,
-    ) -> Result<Box<dyn PreparedInference>> {
-        sample.observation.validate()?;
-        self.prepare_with_policy(&sample.observation.inference_spec(), policy)
-    }
-
-    fn execution_mode(&self) -> &'static str {
-        match self.prepared.borrow().first().map(|(_, plan)| plan.status()) {
-            None => "unprepared",
-            Some(PreparationStatus::Ready {
-                mode: ExecutionMode::Graph,
-                ..
-            }) => "graph",
-            Some(PreparationStatus::Ready {
-                mode: ExecutionMode::Eager,
-                ..
-            }) => "eager",
-            Some(PreparationStatus::Invalidated) => "invalidated",
-            Some(PreparationStatus::RuntimeManaged) => "runtime-managed",
-        }
-    }
-
-    fn clear_prepared(&self) -> Result<()> {
-        self.backend.synchronize()?;
-        self.prepared.borrow_mut().clear();
-        Ok(())
+    /// π0-FAST MUSA has no recorded/captured execution, matching CUDA.
+    fn prepare(&self, _spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
+        Err(Error::Other(
+            "π0-FAST does not implement prepared/captured execution yet".into(),
+        ))
     }
 }
 
@@ -287,6 +298,5 @@ pub fn load(
         backend: context,
         config,
         runtime,
-        prepared: RefCell::new(Vec::new()),
     })))
 }

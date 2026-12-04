@@ -1,36 +1,28 @@
 //! Fixed-shape native-BF16 π0-FAST inference runtime on MUSA.
 //!
-//! Execution is two explicit phases, and each one is a unit a plan can run on
-//! its own -- eagerly, or recorded and replayed:
+//! Execution is two explicit phases:
 //!
-//! 1. **Prefix** ([`Pi0FastBf16Runtime::prefix`]): the SigLIP tower + projector
-//!    produce image embeddings, the prompt token ids are looked up and scaled,
-//!    the two are concatenated, and the Gemma stack runs once with
-//!    bidirectional attention. Each layer's K/V is parked in a cache sized for
-//!    the prefix plus every decoding step. The LM head then argmaxes the last
-//!    position into a device slot.
-//! 2. **Decode** ([`Pi0FastBf16Runtime::decode_step`]): the token in the slot
-//!    is fed straight into the tied embedding lookup through the persistent
-//!    cache, one layer after another, and the LM head argmaxes the next token
-//!    back into the same slot.
-//!
-//! The ids stay on the device throughout. Appending a token to the output and
-//! advancing the step counter happen on the device too
-//! ([`DecodeOutput`]), so the only host round trip is the caller's decision of
-//! when to stop: it reads one id per step when it has a `stop_token`, and
-//! nothing at all when it has none. A step takes its position either from the
-//! host or, when the step is a recorded graph, from the device counter
-//! ([`DecodePosition`]).
+//! 1. **Prefix**: the SigLIP tower + projector produce image embeddings, the
+//!    prompt token ids are looked up and scaled, the two are concatenated, and
+//!    the Gemma stack runs once with bidirectional attention. Each layer's
+//!    K/V is parked in a cache sized for the prefix plus every decoding step.
+//! 2. **Decode**: the LM head argmaxes the last position, the winning token is
+//!    written to a device buffer, and it is fed straight back into the tied
+//!    embedding lookup through the persistent cache. The ids stay on the device
+//!    inside the loop; the only exception is a caller-supplied `stop_token`,
+//!    which needs one host read per step to know when to truncate the stream.
+//!    Without one the loop runs the whole action budget and reads back only the
+//!    final tensor.
 //!
 //! The runtime returns the raw action tokens. FAST detokenization (BPE + DCT)
 //! is action postprocessing and belongs to the Python policy layer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::backend::{ops, Context, DeviceBuffer as MusaBuffer, RuntimeBackend};
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
+use ops::ExecutionSession;
 
-use super::bf16_executor::DecodePosition;
 use super::{
     language_layer_bf16, language_layer_cached_decode_bf16, vision_layer_bf16, Pi0FastConfig,
     StaticBf16Pi0FastWeights,
@@ -123,27 +115,6 @@ fn last_row(hidden: &Tensor) -> Result<Tensor> {
         .map_err(Error::Other)
 }
 
-/// Device words the decode loop reads and writes in place.
-pub(super) struct DecodeOutput {
-    /// The last token sampled, which the next step embeds. I32 `[1]`.
-    pub slot: Tensor,
-    /// Every generated id in order. I32 `[max_action_tokens]`.
-    pub tokens: Tensor,
-    /// How many ids `tokens` holds. I32 `[1]`.
-    pub step: Tensor,
-    /// Valid rows of every KV cache for the step being run. I32 `[1]`.
-    pub kv_len: Tensor,
-}
-
-/// What the decode steps read from the prefix: one KV cache per layer.
-pub(super) struct DecodeState {
-    keys: Vec<Tensor>,
-    values: Vec<Tensor>,
-    /// Rows of every cache the prefix filled; the first decode step writes
-    /// the row after them.
-    pub(super) prefix_len: usize,
-}
-
 /// Arena reservation for one `infer` traversal: `(peak, sum)`.
 ///
 /// The session's default allocator is a size-segregated pool: a buffer that is
@@ -215,6 +186,13 @@ pub struct Pi0FastBf16Runtime {
     /// Maps the pruned LM-head columns back to global token ids; see
     /// [`super::action_head_remap`].
     lm_head_remap: Tensor,
+    /// Persistent arena for the per-call intermediates. Without it every
+    /// intermediate is a raw allocation pair.
+    arena: Mutex<Option<ArenaState>>,
+}
+
+struct ArenaState {
+    session: ExecutionSession,
 }
 
 impl Pi0FastBf16Runtime {
@@ -237,6 +215,7 @@ impl Pi0FastBf16Runtime {
             config,
             weights,
             lm_head_remap,
+            arena: Mutex::new(None),
         })
     }
 
@@ -252,6 +231,45 @@ impl Pi0FastBf16Runtime {
         &self.config
     }
 
+    /// Run `operation` inside the persistent arena. The session is kept while
+    /// its capacity covers the call; a larger prompt only replaces it when the
+    /// estimate no longer fits, since every prepare traversal clears its own
+    /// shape table.
+    fn with_arena<T>(
+        &self,
+        token_count: usize,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let capacity = arena_capacity(&self.config, token_count);
+        let mut arena = self
+            .arena
+            .lock()
+            .map_err(|_| Error::Other("π0-FAST arena mutex is poisoned".into()))?;
+        if arena
+            .as_ref()
+            .is_none_or(|state| state.session.workspace().capacity() < capacity)
+        {
+            *arena = Some(ArenaState {
+                session: ExecutionSession::with_capacity(capacity, self.ctx().device_id())?,
+            });
+        }
+        let state = arena.as_ref().expect("arena is populated above");
+        ops::prepare_with_session(&state.session, operation)
+    }
+
+    /// Bytes of the arena the last call used.
+    pub fn arena_used_bytes(&self) -> usize {
+        self.arena
+            .lock()
+            .ok()
+            .and_then(|arena| {
+                arena
+                    .as_ref()
+                    .map(|state| state.session.workspace().used())
+            })
+            .unwrap_or(0)
+    }
+
     /// Longest token sequence the decode loop can address: the whole prompt
     /// (conversation prefix + BOS) plus every action token.
     pub fn max_sequence(&self, token_count: usize) -> usize {
@@ -263,13 +281,32 @@ impl Pi0FastBf16Runtime {
     /// `patches` is the FP32 patch-major tensor PaliGemma's SigLIP tower
     /// consumes; the BF16 encoder input is produced inside the patch embedding.
     fn embed_images(&self, patches: &Tensor) -> Result<Tensor> {
+        let projection = self.image_projection(patches)?;
+        self.finish_images(&projection)
+    }
+
+    /// The FP32 patch GEMM on its own.
+    ///
+    /// Separate from [`Self::finish_images`] because muBLAS's FP32 GEMM refuses
+    /// stream capture on this stack; the split keeps that constraint local to
+    /// this function instead of the whole image path.
+    pub(super) fn image_projection(&self, patches: &Tensor) -> Result<Tensor> {
+        super::bf16_executor::vision_patch_projection_f32(
+            self.ctx(),
+            &self.weights.patch_embedding,
+            patches,
+        )
+    }
+
+    /// Position epilogue plus the whole vision tower and projector.
+    fn finish_images(&self, projection: &Tensor) -> Result<Tensor> {
         let config = &self.config;
         let weights = &self.weights;
         let patches_per_view = config.patches_per_view();
-        let mut hidden = super::bf16_executor::vision_patch_embed_f32_bf16(
+        let mut hidden = super::bf16_executor::vision_patch_position_f32_bf16(
             self.ctx(),
             &weights.patch_embedding,
-            patches,
+            projection,
             patches_per_view,
         )?;
         for layer in &weights.vision_layers {
@@ -308,20 +345,67 @@ impl Pi0FastBf16Runtime {
         )
     }
 
-    /// Run the observation through the prefix and sample the first action
-    /// token into `output`.
-    ///
-    /// `token_count` is the prompt length, which already includes the BOS token
-    /// the reference appends. What comes back is the per-layer KV caches the
-    /// decode steps read. They are arena allocations: a caller that records
-    /// this call has to keep them alive until it has recorded the steps too.
-    pub(super) fn prefix(
+    /// Full observation-to-token inference. `token_count` is the prompt length,
+    /// which already includes the BOS token the reference appends.
+    pub fn infer(
         &self,
         patches: &Tensor,
         token_ids: &MusaBuffer,
         token_count: usize,
-        output: &DecodeOutput,
-    ) -> Result<DecodeState> {
+        stop_token: Option<u32>,
+    ) -> Result<Vec<u32>> {
+        self.with_arena(token_count, || {
+            self.infer_arena(patches, token_ids, token_count, stop_token)
+        })
+    }
+
+    /// One full traversal. The caller has already bound the arena.
+    fn infer_arena(
+        &self,
+        patches: &Tensor,
+        token_ids: &MusaBuffer,
+        token_count: usize,
+        stop_token: Option<u32>,
+    ) -> Result<Vec<u32>> {
+        let step_bytes = std::mem::size_of::<u32>();
+        let tokens = MusaBuffer::alloc(
+            self.config.max_action_tokens * step_bytes,
+            self.ctx().device_id(),
+        )
+        .map_err(Error::Other)?;
+        let produced = self.infer_core(patches, token_ids, token_count, &tokens, stop_token)?;
+        self.ctx().synchronize()?;
+        let mut bytes = vec![0u8; produced * step_bytes];
+        tokens.copy_to_host(&mut bytes).map_err(Error::Other)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect())
+    }
+
+    /// The traversal both paths share: prefix, then `max_action_tokens` decode
+    /// steps written into `tokens`. Returns the number of ids the caller should
+    /// read back (a stop token truncates the stream).
+    fn infer_core(
+        &self,
+        patches: &Tensor,
+        token_ids: &MusaBuffer,
+        token_count: usize,
+        tokens: &MusaBuffer,
+        stop_token: Option<u32>,
+    ) -> Result<usize> {
+        let image = self.embed_images(patches)?;
+        self.infer_core_from_images(image, token_ids, token_count, tokens, stop_token)
+    }
+
+    fn infer_core_from_images(
+        &self,
+        image: Tensor,
+        token_ids: &MusaBuffer,
+        token_count: usize,
+        tokens: &MusaBuffer,
+        stop_token: Option<u32>,
+    ) -> Result<usize> {
         let config = &self.config;
         if token_count == 0 || token_count > config.max_token_len {
             return Err(Error::Other(format!(
@@ -329,99 +413,78 @@ impl Pi0FastBf16Runtime {
                 config.max_token_len
             )));
         }
-        if output.tokens.numel() != config.max_action_tokens {
+        let step_bytes = std::mem::size_of::<u32>();
+        let required = config.max_action_tokens * step_bytes;
+        if tokens.len() < required {
             return Err(Error::Other(format!(
-                "pi0fast token output holds {} ids but {} are required",
-                output.tokens.numel(),
-                config.max_action_tokens
+                "pi0fast token output holds {} bytes but {required} are required",
+                tokens.len()
             )));
         }
         let max_sequence = self.max_sequence(token_count);
 
-        let image = self.embed_images(patches)?;
         let language = self.embed_tokens(token_ids, token_count)?;
         let prefix = ops::concat_rows(self.ctx(), &image, &language)?;
 
         let (hidden, keys, values) = self.decode_prefix(prefix, max_sequence)?;
-        let state = DecodeState {
-            keys,
-            values,
-            prefix_len: token_count + config.patch_tokens(),
-        };
+        let prefix_len = token_count + config.patch_tokens();
 
         // The LM head and every decode step run inside the decode scope so the
         // dispatcher may pick the assembly decode tiles for registered weights.
         let _decode_scope = ops::decode_scope();
-        let logits = self.lm_head(&hidden)?;
-        self.sample(&logits, output)?;
-        // The stream starts here whatever the device counters held from the
-        // last call.
-        apxinf_musa::kernels::sampling::set_i32_pair(
-            self.ctx(),
-            &output.step,
-            -1,
-            &output.kv_len,
-            0,
-        )?;
-        self.publish(output, state.prefix_len)?;
-        Ok(state)
-    }
+        let mut logits = self.lm_head(&hidden)?;
 
-    /// One decode step: embed the token in `output.slot`, run the language
-    /// stack against the prefix's caches, and sample the next token back into
-    /// `output.slot`.
-    pub(super) fn decode_step(
-        &self,
-        state: &DecodeState,
-        position: &DecodePosition,
-        output: &DecodeOutput,
-    ) -> Result<()> {
-        let config = &self.config;
-        let _decode_scope = ops::decode_scope();
-        let slot = MusaBuffer::from_tensor(&output.slot).map_err(Error::Other)?;
-        let mut step_hidden =
-            embedding_lookup_generated(self.ctx(), &self.weights.token_embedding, &slot, 1)?;
-        for (index, layer) in self.weights.language_layers.iter().enumerate() {
-            step_hidden = language_layer_cached_decode_bf16(
+        // One generated token per step: argmax on device, feed the id straight
+        // back into the tied embedding lookup through the same device buffer.
+        // The ids come home only when a stop token is requested (the `|`
+        // terminator ends the stream one step after it is emitted; the
+        // detokenizer truncates there regardless). Without one -- the
+        // benchmark path -- the loop makes no host round trip at all.
+        let mut produced = config.max_action_tokens;
+        for step in 0..config.max_action_tokens {
+            let slot = tokens
+                .view(step * step_bytes, step_bytes)
+                .map_err(Error::Other)?;
+            let mut slot_tensor = slot
+                .as_tensor(Shape::new(vec![1]), DType::I32)
+                .map_err(Error::Other)?;
+            ops::argmax(
                 self.ctx(),
-                config.language,
-                layer,
-                &step_hidden,
-                &state.keys[index],
-                &state.values[index],
-                position,
-                config.rms_norm_eps,
-                config.rope_theta,
+                &logits,
+                Some(&self.lm_head_remap),
+                &mut slot_tensor,
             )?;
+            if let Some(stop) = stop_token {
+                // `copy_to_host` is a blocking transfer, so it orders after the
+                // argmax launch; no separate `synchronize` is needed.
+                let mut raw = [0u8; 4];
+                slot.copy_to_host(&mut raw).map_err(Error::Other)?;
+                if u32::from_ne_bytes(raw) == stop {
+                    produced = step + 1;
+                    break;
+                }
+            }
+            if step + 1 == config.max_action_tokens {
+                break;
+            }
+            let mut step_hidden =
+                embedding_lookup_generated(self.ctx(), &self.weights.token_embedding, &slot, 1)?;
+            for (index, layer) in self.weights.language_layers.iter().enumerate() {
+                step_hidden = language_layer_cached_decode_bf16(
+                    self.ctx(),
+                    config.language,
+                    layer,
+                    &step_hidden,
+                    &keys[index],
+                    &values[index],
+                    prefix_len + step,
+                    config.rms_norm_eps,
+                    config.rope_theta,
+                )?;
+            }
+            logits = self.lm_head(&step_hidden)?;
         }
-        let logits = self.lm_head(&step_hidden)?;
-        self.sample(&logits, output)?;
-        self.publish(output, state.prefix_len)
-    }
-
-    /// Greedy pick from one logits row, remapped into the table's rows.
-    fn sample(&self, logits: &Tensor, output: &DecodeOutput) -> Result<()> {
-        let mut slot = output.slot.clone();
-        ops::argmax(self.ctx(), logits, Some(&self.lm_head_remap), &mut slot)
-    }
-
-    /// Append the sampled token to the stream and advance the counters.
-    ///
-    /// This is on the device rather than in the caller's loop because a
-    /// recorded step cannot let the host keep count between replays. `kv_base`
-    /// is `prefix_len + 1`: the step that follows writes row `prefix_len +
-    /// step` and attends over itself, so its valid length is `step + kv_base`.
-    fn publish(&self, output: &DecodeOutput, prefix_len: usize) -> Result<()> {
-        let kv_base = i32::try_from(prefix_len + 1)
-            .map_err(|_| Error::Other("π0-FAST prefix is too long for the decode counters".into()))?;
-        apxinf_musa::kernels::sampling::decode_publish(
-            self.ctx(),
-            &output.slot,
-            &output.tokens,
-            &output.step,
-            &output.kv_len,
-            kv_base,
-        )
+        Ok(produced)
     }
 
     fn decode_prefix(

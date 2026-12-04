@@ -29,66 +29,75 @@ which is why every figure here names the run it came from.
 
 π0-FAST is BF16 only: `auto` and `bf16` resolve to the same compute path, and
 the family refuses FP8 because its argmax decoder has no error budget for a
-guessed activation scale. A prepared plan records two graphs: the **prefix**
-(vision tower, prompt, first argmax) and **one decode step**. The step is
-recorded once and replayed at every depth, because no launch argument changes
-with the depth: the RoPE row is read from a device counter the recorded step
-advances itself, and the attention kernel reads the valid KV length from a
-device word, stops its KV loop at that row and scores only the partial
-64-row tile at the end against it. The KV caches are allocated to the longest
-sequence up front, so that length is the only thing that separates a valid row
-from an unwritten one. The argmax-to-embedding feedback stays on
-device, so the host transfer in the captured path is the public token output —
-plus one 4-byte read per replayed step when the request carries a `stop_token`,
-which is how the stream ends at the terminator without decoding the rest of the
-budget. With and without a stop token the request takes the same plan.
+guessed activation scale.
 
-The device-side KV length is the MP22 assembly attention's alone; on another
-route there is no step to record and the plan takes the eager fallback.
+It has no prepared or captured execution, matching `pi0fast` on CUDA: `prepare`
+returns an error and every request takes the eager traversal. A fixed-shape plan
+would be keyed on the prompt token count, and the policy's prompt
+(`Task: …, State: …`) changes length from frame to frame, so the plan would be
+rebuilt whenever the state string does. The graph saved single-digit
+milliseconds on a ~500 ms request, which does not pay for that machinery.
 
 Measured on M1000 (mp_22), π0-FAST BF16, 2 views, 40-token prompt, through the
 Python binding's policy entry point on a random frame. A random frame never
 emits the FAST terminator, so the stop rows use the stream's own ids:
 
-| | single-step graph | whole-stream graph | eager |
-|---|---|---|---|
-| first request after load (builds the plan) | 23.4 s | 61.4 s | — |
-| `stop_token` on the 1st id (prefix only), p50 of 20 | 0.389 s | not offered | 0.43 s |
-| `stop_token` on the 8th id, p50 of 20 | 0.754 s | not offered | 0.75 s |
-| whole 256-id budget, p50 of 5 | 13.79 s | 13.65 s | — |
+| | eager |
+|---|---|
+| `stop_token` on the 1st id (prefix only), p50 of 20 | 0.392 s |
+| `stop_token` on the 8th id, p50 of 20 | 0.75 s |
+| whole 256-id budget, p50 of 5 | 13.79 s |
 
-The two graph plans cost the same per step (about 53 ms), and neither reads the
-whole cache: the attention loop stops at the valid KV length, so a step at
-depth `d` costs `ceil(d / 64)` tiles of 64 rows. On the M1000 that is 31 µs of
-attention per call at one valid row and 217 µs at the 808-row capacity, and the
-device-length form matches the host-length one within 0.1 µs at every length
-measured. The recorded step therefore does the eager loop's work, with the
-cache handed over whole instead of narrowed on the host first. What the
-single-step plan changes is that a request with a `stop_token` now replays a
-graph and returns after as many steps as the stream is long, instead of running
-eager.
+These were taken with an ad-hoc same-process harness, so read them with
+[the benchmark caveats](#measuring-a-change) below; the eager path has not
+changed since.
 
-The recorded prefix covers patchification and the FP32 SigLIP patch GEMM too.
-MUSA 5.1 rejected stream capture of muBLAS's FP32
-path; 5.2 accepts it, so the plan keeps no eager prologue (the probe in
-`kernels/gemm/f32.rs` pins the capability).
+An idle decode step is about 52.5 ms, and most of that is the 18-layer GEMMs,
+not attention: the attention loop stops at the valid KV length, so a step at
+depth `d` costs `ceil(d / 64)` tiles of 64 rows -- 31 µs of attention per call
+at one valid row and 217 µs at the 808-row capacity on the M1000. The decode
+cache is reserved at full capacity and narrowed on the host to the rows written
+so far, because the eager path hands attention exactly the buffer it should
+read.
 
-`stop_token_ends_the_replayed_decode_early` in the same file checks that the
-plan stops on the first id and on a mid-stream id, after as many replays as
-there are ids before it.
+`stop_token_ends_the_decode_early` in `crates/apxinf-model/tests/pi0fast_musa.rs`
+checks that the stream stops on the first id and on a mid-stream id, after as
+many steps as there are ids before it.
 
 The decoded stream is checked against a PyTorch reference rather than only
 against a second run of the port. `scripts/pi0fast_torch_reference.py` loads the
-same checkpoint into `transformers`' PaliGemma and runs the FAST recipe: the
-SigLIP patch projection at FP32 with the tower, projector and Gemma stack at the
-checkpoint's BF16, image embeddings unscaled and prompt/generated ids scaled by
-`bf16(sqrt(2048))`, the two-view prefix, and the pruned action window with the
-port's higher-index argmax tie rule. `matches_the_torch_eager_reference_token_for_token`
-in `crates/apxinf-model/tests/pi0fast_musa.rs` compares the two streams on a
-deterministic frame; `scripts/pi0fast_musa_compare.py` runs the same
-comparison through the Python binding. The comparison is token-exact over the
-whole recorded window, including a decode step where the reference's top two
-BF16 logits are equal — the tie rule and not the arithmetic decides it.
+same checkpoint into `transformers'` PaliGemma and runs the FAST recipe: the
+SigLIP patch projection at FP32 from the checkpoint's own tensors (the port
+uploads those F32 tensors unchanged; converting the model to BF16 first and
+widening the weight back would run a rounded one), with the tower, projector and
+Gemma stack at the checkpoint's BF16, image embeddings unscaled and
+prompt/generated ids scaled by `bf16(sqrt(2048))`, the two-view prefix, and the
+pruned action window under the upstream `torch.argmax` rule (the first maximum
+wins a tie). The checkpoint stores those three patch tensors as F32 and they are
+not on the BF16 grid, so the reference keeps the originals rather than a
+rounded-then-widened-back copy; on this frame that leaves the ids unchanged,
+but the code no longer depends on the rounding being harmless.
+
+The port's own argmax keeps the higher index on an exact tie, as the CUDA kernel
+does, so the two rules can disagree in principle. On the recorded stream they do
+not: the reference has no ties, and the port's single tie (step 3, between
+255686 and 255689) resolves to the id the reference ranks strictly highest.
+
+The reference's 256-token output is checked in as
+`crates/apxinf-model/tests/fixtures/pi0fast_reference_smoke.json`. The port
+reproduces it id for id over the first 146 steps and then forks: the port
+attends over its KV cache while the reference recomputes the prefix, and after
+~140 steps of a degenerate pad loop the reference's top three logits sit within
+0.19 of each other, so the two BF16 reduction orders decide the argmax.
+`matches_the_torch_eager_reference_token_for_token` therefore pins the first 128
+ids -- well before that fork -- and the fixture still carries the whole budget.
+
+The window's `|` terminator is 235371, and it never appears in this stream, so
+the fixture cannot exercise an early stop on a real terminator. The policy's
+`stop_token` path is covered by `stop_token_ends_the_decode_early`, which uses
+two ids from the stream itself; on a real LIBERO frame the terminator lands at
+token 12-30 of 256 and ends the decode there. `scripts/pi0fast_musa_compare.py`
+runs the same comparison through the Python binding.
 
 ## Enabling it
 

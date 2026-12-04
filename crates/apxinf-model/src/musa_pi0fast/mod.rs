@@ -25,7 +25,6 @@ mod bf16_runtime;
 mod bf16_weights;
 mod config;
 mod device_weights;
-mod prepared;
 mod static_bf16_weights;
 mod vla_runtime;
 mod weights;
@@ -175,42 +174,20 @@ pub(super) fn split_qkv_bias(
     Ok(AttentionQkv { q, k, v })
 }
 
-/// The rows of a KV cache one MQA call attends over.
-pub(super) enum KeyLength {
-    /// A host count: the cache is narrowed to it before the launch.
-    Host(usize),
-    /// A device word the kernel reads at launch time: the cache is handed
-    /// over at its full capacity. This is what a recorded decode step uses,
-    /// since a replay cannot carry a new count as a launch argument.
-    Device(apxinf_core::Tensor),
-}
-
 /// MQA over a KV cache that may be longer than the valid prefix.
 ///
 /// The CUDA runtime passes `valid_key_tokens` to `kv_cache_attention`; MUSA's
 /// attention derives the key extent from the tensor it is given, so the same
-/// call is expressed by narrowing the cache to the valid rows first. A device
-/// length skips the narrowing: the assembly reads the count itself.
+/// call is expressed by narrowing the cache to the valid rows first.
 pub(super) fn attention_mqa(
     ctx: &backend::Context,
     query: &apxinf_core::Tensor,
     key: &apxinf_core::Tensor,
     value: &apxinf_core::Tensor,
-    valid: KeyLength,
+    valid_key_tokens: usize,
 ) -> apxinf_core::Result<apxinf_core::Tensor> {
     let [query_tokens, query_heads, head_dim] = attention_rank3(query, "MQA query")?;
     let [key_capacity, kv_heads, key_head_dim] = attention_mqa_kv_shape(key, "MQA key")?;
-    let key_tokens = match &valid {
-        KeyLength::Host(valid_key_tokens) => {
-            if *valid_key_tokens == 0 || *valid_key_tokens > key_capacity {
-                return Err(apxinf_core::Error::Other(
-                    "PI0-FAST MQA contract mismatch".into(),
-                ));
-            }
-            *valid_key_tokens
-        }
-        KeyLength::Device(_) => key_capacity,
-    };
     if value.shape() != key.shape()
         || query.dtype() != apxinf_core::DType::BF16
         || key.dtype() != query.dtype()
@@ -218,50 +195,25 @@ pub(super) fn attention_mqa(
         || kv_heads != 1
         || query_heads % kv_heads != 0
         || key_head_dim != head_dim
+        || valid_key_tokens == 0
+        || valid_key_tokens > key_capacity
     {
         return Err(apxinf_core::Error::Other(
             "PI0-FAST MQA contract mismatch".into(),
         ));
     }
-    // The host form goes through the ops entry, which takes a batch dimension;
-    // the device form calls the kernel entry, which takes the query as
-    // `[tokens, heads, head_dim]` and each cache as the plain `[rows, head_dim]`
-    // view. `key_tokens` is the extent both hand over: the valid rows, or the
-    // whole cache when the kernel reads the valid length itself.
-    match valid {
-        KeyLength::Host(_) => {
-            let key = cache_rows(key, key_tokens, head_dim, "MQA key")?
-                .reshape(vec![1, key_tokens, 1, head_dim])?;
-            let value = cache_rows(value, key_tokens, head_dim, "MQA value")?
-                .reshape(vec![1, key_tokens, 1, head_dim])?;
-            let query = query.reshape(vec![1, query_tokens, query_heads, head_dim])?;
-            let mut output = ctx.allocate_output(
-                apxinf_core::Shape::new(vec![1, query_tokens, query_heads, head_dim]),
-                apxinf_core::DType::BF16,
-            )?;
-            let args = backend::ops::AttentionArgs::new(&query, &key, &value, &mut output);
-            backend::ops::attention(ctx, args)?;
-            output.reshape(vec![query_tokens, query_heads, head_dim])
-        }
-        KeyLength::Device(kv_len) => {
-            let key = cache_rows(key, key_tokens, head_dim, "MQA key")?;
-            let value = cache_rows(value, key_tokens, head_dim, "MQA value")?;
-            let mut output = ctx.allocate_output(
-                apxinf_core::Shape::new(vec![query_tokens, query_heads, head_dim]),
-                apxinf_core::DType::BF16,
-            )?;
-            apxinf_musa::kernels::attention::mqa_bf16_into_with_device_key_len(
-                ctx,
-                query,
-                &key,
-                &value,
-                &mut output,
-                &kv_len,
-                apxinf_musa::kernels::TacticDispatch::AllowFallback,
-            )?;
-            Ok(output)
-        }
-    }
+    let key = cache_rows(key, valid_key_tokens, head_dim, "MQA key")?
+        .reshape(vec![1, valid_key_tokens, 1, head_dim])?;
+    let value = cache_rows(value, valid_key_tokens, head_dim, "MQA value")?
+        .reshape(vec![1, valid_key_tokens, 1, head_dim])?;
+    let query = query.reshape(vec![1, query_tokens, query_heads, head_dim])?;
+    let mut output = ctx.allocate_output(
+        apxinf_core::Shape::new(vec![1, query_tokens, query_heads, head_dim]),
+        apxinf_core::DType::BF16,
+    )?;
+    let args = backend::ops::AttentionArgs::new(&query, &key, &value, &mut output);
+    backend::ops::attention(ctx, args)?;
+    output.reshape(vec![query_tokens, query_heads, head_dim])
 }
 
 pub(super) fn attention_mha(

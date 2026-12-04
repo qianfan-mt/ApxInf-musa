@@ -325,42 +325,8 @@ pub(crate) fn mqa_bf16_into_with_workspace(
         output,
         key_tokens,
         None,
-        None,
         tactic,
         workspace_limit,
-    )
-}
-
-/// [`mqa_bf16_into`] with the valid KV length read from device memory.
-///
-/// `k` and `v` are handed over at their full capacity and `key_len` is a
-/// one-element int32 tensor holding how many of those rows are valid at launch
-/// time. A captured launch bakes its scalars, so an autoregressive step that is
-/// recorded once and replayed against a growing KV cache cannot carry the
-/// length as an argument; this form is what such a caller records. The kernel
-/// and its arithmetic are `mqa_bf16_into`'s with `key_tokens = *key_len`; only
-/// the MP22 assembly reads the length from memory, so another route is an
-/// error rather than a silent host-length launch.
-pub fn mqa_bf16_into_with_device_key_len(
-    ctx: &MusaContext,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    output: &mut Tensor,
-    key_len: &Tensor,
-    tactic: TacticDispatch,
-) -> Result<()> {
-    mqa_into_with_workspace(
-        ctx,
-        q,
-        k,
-        v,
-        output,
-        k.shape().dims().first().copied().unwrap_or(0),
-        None,
-        Some(key_len),
-        tactic,
-        usize::MAX,
     )
 }
 
@@ -390,7 +356,6 @@ pub(crate) fn mqa_fp8_into_with_workspace(
         output,
         key_tokens,
         Some(inverse_output_scale),
-        None,
         tactic,
         workspace_limit,
     )
@@ -419,7 +384,6 @@ fn mqa_into_with_workspace(
     output: &mut Tensor,
     key_tokens: usize,
     quantized: Option<f32>,
-    device_key_len: Option<&Tensor>,
     tactic: TacticDispatch,
     workspace_limit: usize,
 ) -> Result<()> {
@@ -481,9 +445,6 @@ fn mqa_into_with_workspace(
         }
         None => require_output_tensor(ctx, output, &[tokens, heads, head_dim], "mqa", "out")?,
     }
-    if let Some(key_len) = device_key_len {
-        require_device_key_len(ctx, key_len, quantized.is_some())?;
-    }
     crate::workspace::note_shape(crate::workspace::OperationShape::Attention {
         queries: tokens,
         keys: key_tokens,
@@ -504,18 +465,7 @@ fn mqa_into_with_workspace(
         return Ok(());
     }
     let Some(inverse_scale) = quantized else {
-        return launch_mqa(
-            ctx,
-            q,
-            k,
-            v,
-            output,
-            tokens,
-            available,
-            key_tokens,
-            device_key_len,
-            tactic,
-        );
+        return launch_mqa(ctx, q, k, v, output, tokens, available, key_tokens, tactic);
     };
     require_fp8_native_route(tactic)?;
     let bytes = super::contracts::checked_bytes(
@@ -539,58 +489,9 @@ fn mqa_into_with_workspace(
         tokens,
         available,
         key_tokens,
-        None,
         tactic,
     )?;
     super::quantization::quantize_fixed_e4m3_inverse(ctx, &bf16_output, output, inverse_scale)
-}
-
-/// Check a device-side KV length: a one-element int32 tensor on this device,
-/// and a build whose attention kernel reads the length from memory at all.
-///
-/// Only the MP22 assembly does. The MP31 MUTLASS route takes the length as a
-/// launch scalar, which a recorded replay would keep at its recorded value: a
-/// wrong answer with no symptom, so it is refused here instead.
-fn require_device_key_len(ctx: &MusaContext, key_len: &Tensor, quantized: bool) -> Result<()> {
-    if quantized || !mqa_key_length_on_device() {
-        return Err(Error::Other(
-            "MUSA attention::mqa_bf16 reads a device-side KV length only on the MP22 assembly route"
-                .into(),
-        ));
-    }
-    let expected = apxinf_core::Device::Musa(ctx.device_id());
-    if key_len.dtype() != DType::I32 || key_len.device() != expected || key_len.numel() != 1 {
-        return Err(Error::Other(format!(
-            "MUSA mqa expects a one-element I32 key length on {expected}, got {} {:?} on {}",
-            key_len.dtype(),
-            key_len.shape().dims(),
-            key_len.device()
-        )));
-    }
-    #[cfg(apxinf_musa_available)]
-    {
-        let buffer = crate::MusaBuffer::from_tensor(key_len).map_err(Error::Other)?;
-        let needed = DType::I32.size_in_bytes();
-        if buffer.len() < needed {
-            return Err(Error::Other(format!(
-                "MUSA mqa key length storage holds {} bytes but {needed} are required",
-                buffer.len()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Whether [`mqa_bf16_into_with_device_key_len`] is available in this build.
-pub fn mqa_key_length_on_device() -> bool {
-    #[cfg(apxinf_musa_available)]
-    {
-        matches!(crate::D256_ROUTE, "assembly")
-    }
-    #[cfg(not(apxinf_musa_available))]
-    {
-        false
-    }
 }
 
 /// The launch, split by whether this build has a MUSA toolkit.
@@ -605,7 +506,6 @@ fn launch_mqa(
     tokens: usize,
     capacity: usize,
     key_tokens: usize,
-    device_key_len: Option<&Tensor>,
     tactic: TacticDispatch,
 ) -> Result<()> {
     // Two kernels, two targets, and the choice is a property of the build
@@ -640,24 +540,10 @@ fn launch_mqa(
     // SAFETY: the shapes, dtypes and single device are established by the
     // caller; `q`, `k`, `v` and `output` are device allocations that outlive
     // the asynchronous launch on `ctx.stream()`, and the adapter reads no
-    // tensor past the row counts it is given. With `device_key_len` the count
-    // it reads is the device word's, which `require_device_key_len` checked.
+    // tensor past the row counts it is given.
     unsafe {
-        let launch = match device_key_len {
-            // SAFETY: same operands as below; `key_tokens` only names the
-            // metadata entry here and is the capacity by construction.
-            Some(key_len) => ffi::mubin::apxinf_musa_fa_d256_len(
-                tensor_ptr(q)?,
-                tensor_ptr(k)?,
-                tensor_ptr(v)?,
-                tensor_ptr(output)?,
-                tokens,
-                capacity,
-                tensor_ptr(key_len)?.cast::<i32>(),
-                variant as i32,
-                ctx.stream().handle(),
-            ),
-            None => ffi::mubin::apxinf_musa_fa_d256(
+        check_fa_d256(
+            ffi::mubin::apxinf_musa_fa_d256(
                 tensor_ptr(q)?,
                 tensor_ptr(k)?,
                 tensor_ptr(v)?,
@@ -668,8 +554,9 @@ fn launch_mqa(
                 variant as i32,
                 ctx.stream().handle(),
             ),
-        };
-        check_fa_d256(launch, "attention::mqa_bf16").map_err(crate::error::musa_error)
+            "attention::mqa_bf16",
+        )
+        .map_err(crate::error::musa_error)
     }
 }
 
@@ -833,7 +720,6 @@ fn launch_mqa(
     _tokens: usize,
     _capacity: usize,
     _key_tokens: usize,
-    _device_key_len: Option<&Tensor>,
     _tactic: TacticDispatch,
 ) -> Result<()> {
     Err(native_unavailable("attention::mqa_bf16"))

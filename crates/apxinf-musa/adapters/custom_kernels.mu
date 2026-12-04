@@ -1758,65 +1758,6 @@ extern "C" musaError_t apxinf_musa_qkv_rope_bf16(
   return musaGetLastError();
 }
 
-// The cache-write form whose row is read from device memory; see
-// `qkv_rope_bf16_cached_row_kernel` for why it exists. Everything validated
-// here is what the scalar form validates, minus the two row offsets, which
-// live on the device now.
-extern "C" musaError_t apxinf_musa_qkv_rope_bf16_cached_row(
-    const void* qkv, const void* bias, void* q, void* k, void* v, int tokens,
-    int q_heads, int kv_heads, int head_dim, float theta, const int32_t* row,
-    int row_bias, musaStream_t stream) {
-  if (qkv == nullptr || q == nullptr || k == nullptr || v == nullptr ||
-      row == nullptr || tokens <= 0 || q_heads <= 0 || kv_heads <= 0 ||
-      head_dim <= 0 || head_dim % 2 != 0 || head_dim > 1024) {
-    return musaErrorInvalidValue;
-  }
-  if (theta <= 0.0f) {
-    return musaErrorInvalidValue;
-  }
-  const float* frequency = rope_frequency(head_dim / 2, theta, stream);
-  if (frequency == nullptr) {
-    return musaErrorMemoryAllocation;
-  }
-  const dim3 grid(static_cast<unsigned int>(tokens),
-                  static_cast<unsigned int>(q_heads + 2 * kv_heads));
-  qkv_rope_bf16_cached_row_kernel<<<grid, head_dim / 2, 0, stream>>>(
-      static_cast<const __mt_bfloat16*>(qkv),
-      static_cast<const __mt_bfloat16*>(bias), static_cast<__mt_bfloat16*>(q),
-      static_cast<__mt_bfloat16*>(k), static_cast<__mt_bfloat16*>(v), q_heads,
-      kv_heads, head_dim, frequency, row, row_bias);
-  return musaGetLastError();
-}
-
-// ── Greedy decode bookkeeping ─────────────────────────────────────────────
-
-extern "C" musaError_t apxinf_musa_i32_set2(void* first, int32_t first_value,
-                                            void* second, int32_t second_value,
-                                            musaStream_t stream) {
-  if (first == nullptr || second == nullptr) {
-    return musaErrorInvalidValue;
-  }
-  i32_set2_kernel<<<1, 1, 0, stream>>>(
-      static_cast<int32_t*>(first), first_value,
-      static_cast<int32_t*>(second), second_value);
-  return musaGetLastError();
-}
-
-// Appends `*slot` to `tokens`, advances `*step`, and sets `*kv_len` to the
-// number of valid KV rows the step that follows attends over.
-extern "C" musaError_t apxinf_musa_decode_publish(
-    const void* slot, void* tokens, void* step, void* kv_len, int kv_base,
-    musaStream_t stream) {
-  if (slot == nullptr || tokens == nullptr || step == nullptr ||
-      kv_len == nullptr) {
-    return musaErrorInvalidValue;
-  }
-  decode_publish_kernel<<<1, 1, 0, stream>>>(
-      static_cast<const int32_t*>(slot), static_cast<int32_t*>(tokens),
-      static_cast<int32_t*>(step), static_cast<int32_t*>(kv_len), kv_base);
-  return musaGetLastError();
-}
-
 // ── Gated GELU ───────────────────────────────────────────────────────────
 
 extern "C" musaError_t apxinf_musa_geglu_bf16(const void* gate_up, void* output,

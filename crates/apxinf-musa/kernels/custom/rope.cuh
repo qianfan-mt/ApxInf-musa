@@ -1,7 +1,6 @@
 #pragma once
 
 #include "math.cuh"
-#include <stdint.h>
 
 // Apply the vision tower's half-split 2-D rotary embedding to
 // `[tokens, heads, head_dim]`.  The first half of the rotary pairs uses the
@@ -562,15 +561,13 @@ __device__ __forceinline__ void rope_pair_bf16(float first, float second,
 // `grid(tokens, q_heads + 2 * kv_heads)`, `block(head_dim / 2)`. One thread per
 // pair, so `blockDim.x == half_dim` exactly; the bounds check is for the
 // launcher's benefit rather than the kernel's.
-//
-// The body is shared by the entry points below it, which differ only in where
-// the two row offsets come from: `qkv_rope_bf16_kernel` takes them from the
-// launch, `qkv_rope_bf16_cached_row_kernel` reads one of them from device
-// memory so a captured launch can be replayed at a new row.
-__device__ __forceinline__ void qkv_rope_bf16_thread(
-    const __mt_bfloat16* qkv, const __mt_bfloat16* bias, __mt_bfloat16* q,
-    __mt_bfloat16* k, __mt_bfloat16* v, int q_heads, int kv_heads, int head_dim,
-    const float* frequency, int position_offset, int kv_output_offset) {
+__global__ void qkv_rope_bf16_kernel(const __mt_bfloat16* qkv,
+                                     const __mt_bfloat16* bias,
+                                     __mt_bfloat16* q, __mt_bfloat16* k,
+                                     __mt_bfloat16* v, int q_heads, int kv_heads,
+                                     int head_dim, const float* frequency,
+                                     int position_offset,
+                                     int kv_output_offset) {
   const int token = blockIdx.x;
   const int projection_head = blockIdx.y;
   const int half_dim = head_dim / 2;
@@ -653,60 +650,4 @@ __device__ __forceinline__ void qkv_rope_bf16_thread(
     target[destination + pair] = __float2bfloat16(first);
     target[destination + half_dim + pair] = __float2bfloat16(second);
   }
-}
-
-__global__ void qkv_rope_bf16_kernel(const __mt_bfloat16* qkv,
-                                     const __mt_bfloat16* bias,
-                                     __mt_bfloat16* q, __mt_bfloat16* k,
-                                     __mt_bfloat16* v, int q_heads, int kv_heads,
-                                     int head_dim, const float* frequency,
-                                     int position_offset,
-                                     int kv_output_offset) {
-  qkv_rope_bf16_thread(qkv, bias, q, k, v, q_heads, kv_heads, head_dim,
-                       frequency, position_offset, kv_output_offset);
-}
-
-// The cache-write form with the row read from device memory.
-//
-// A captured launch bakes its scalar arguments, so an autoregressive loop that
-// writes one KV row per step cannot be replayed with a new `position_offset`.
-// Here both offsets are `*row + row_bias`: the position of the token and the
-// cache row it lands in are the same number for a decode step, which is the
-// only caller this form has. `tokens` is 1 in that use; with more, `token` is
-// still added on top as in the scalar form. The arithmetic is the shared body
-// above, so the numbers are the scalar form's.
-__global__ void qkv_rope_bf16_cached_row_kernel(const __mt_bfloat16* qkv,
-                                                const __mt_bfloat16* bias,
-                                                __mt_bfloat16* q,
-                                                __mt_bfloat16* k,
-                                                __mt_bfloat16* v, int q_heads,
-                                                int kv_heads, int head_dim,
-                                                const float* frequency,
-                                                const int32_t* row,
-                                                int row_bias) {
-  const int offset = *row + row_bias;
-  qkv_rope_bf16_thread(qkv, bias, q, k, v, q_heads, kv_heads, head_dim,
-                       frequency, offset, offset);
-}
-
-// One thread each: the bookkeeping of a recorded greedy decode loop, which
-// cannot be done on the host between replays.
-//
-// `i32_set2_kernel` writes two constants, and `decode_publish_kernel` appends
-// the token in `slot` to `tokens`, advances `step`, and sets `kv_len` to the
-// number of valid KV rows the next step attends over. Two int32 words and one
-// token per step, so a single thread is the whole grid.
-__global__ void i32_set2_kernel(int32_t* first, int32_t first_value,
-                                int32_t* second, int32_t second_value) {
-  *first = first_value;
-  *second = second_value;
-}
-
-__global__ void decode_publish_kernel(const int32_t* slot, int32_t* tokens,
-                                      int32_t* step, int32_t* kv_len,
-                                      int kv_base) {
-  const int next = *step + 1;
-  tokens[next] = *slot;
-  *step = next;
-  *kv_len = next + kv_base;
 }

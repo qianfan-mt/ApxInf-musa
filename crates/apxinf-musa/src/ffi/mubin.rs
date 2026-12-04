@@ -50,22 +50,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    /// [`apxinf_musa_fa_d256`] with the valid KV length read from a
-    /// caller-owned int32 device word instead of the adapter's cache.
-    /// `key_tokens` is replaced by that word; `capacity` names the cached
-    /// `cu_seqlens_q` entry and must be the operand's row count.
-    pub fn apxinf_musa_fa_d256_len(
-        q: *const c_void,
-        k: *const c_void,
-        v: *const c_void,
-        out: *mut c_void,
-        tokens: i32,
-        capacity: i32,
-        key_tokens_device: *const i32,
-        variant: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
     /// Why the last call on this thread failed. A static string.
     pub fn apxinf_musa_fa_d256_last_error() -> *const c_char;
 }
