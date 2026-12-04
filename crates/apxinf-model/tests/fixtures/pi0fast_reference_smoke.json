@@ -1,5 +1,8 @@
 {
  "source": "transformers PaliGemma eager, FP32 patch embed + BF16 encoder, MUSA",
+ "checkpoint": "/home/dev/jiankun.xu/ckpt/pi0fast-libero-v044/model.safetensors",
+ "checkpoint_sha256": "ff8933367c66246cbbe8acbbb057362e2970bc3743bd5a64260bed12cdd4216c",
+ "command": "scripts/pi0fast_torch_reference.py --checkpoint /home/dev/jiankun.xu/ckpt/pi0fast-libero-v044/model.safetensors --steps 256 --image pattern --prompt smoke --attn eager --decode recompute --out /tmp/ref_recompute.json",
  "steps": 256,
  "input": {
   "views": 2,
@@ -7,6 +10,7 @@
   "image": "pattern",
   "prompt": "smoke",
   "attention": "eager",
+  "decode": "recompute",
   "token_ids": [
    2,
    235248,

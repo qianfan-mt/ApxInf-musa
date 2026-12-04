@@ -35,7 +35,7 @@ pub use bf16_executor::{
 };
 pub use bf16_runtime::Pi0FastBf16Runtime;
 pub use bf16_weights::{bf16_to_device, f32_to_device, Bf16LinearWeights};
-pub use config::{Pi0FastConfig, Pi0FastLanguageConfig, Pi0FastPerformanceProfile};
+pub use config::{Pi0FastConfig, Pi0FastLanguageConfig};
 pub use static_bf16_weights::{
     Bf16DeviceLanguageLayer, Bf16DeviceLayerNorm, Bf16DeviceVisionBlock,
     StaticBf16Pi0FastWeights, VisionPatchEmbeddingF32,

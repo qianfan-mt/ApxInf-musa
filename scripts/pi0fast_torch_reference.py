@@ -19,21 +19,36 @@ and both LeRobot and the port drop it from the prefix rather than embedding a
 zero image, so the prefix is `2 * 256` image rows plus the prompt. The token ids
 this script prints are checked into the device test.
 
-Usage: `python scripts/pi0fast_torch_reference.py [--steps N] [--out FILE]`
-Needs torch (a MUSA build works on M1000), transformers and safetensors.
+`--decode recompute` (the default) rebuilds the prefix every step, the strongest
+independent check; `--decode cache` keeps a `DynamicCache` the way the port does.
+The two are mathematically identical, but their BF16 reduction orders can pick
+different ids once a near-tied argmax comes up, so the cached stream is what
+isolates "cache vs recompute" from "port vs torch".
+
+The output records the checkpoint path, its SHA-256 and the exact command, and
+the script asserts that its hand-built PaliGemma config agrees with the
+checkpoint's LeRobot `config.json` on the fields that file declares.
+
+Usage: `python scripts/pi0fast_torch_reference.py [--steps N] [--decode cache]
+[--out FILE]`. Needs torch (a MUSA build works on M1000), transformers and
+safetensors.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from safetensors.torch import load_file
 from transformers import (
+    DynamicCache,
     GemmaConfig,
     PaliGemmaConfig,
     PaliGemmaForConditionalGeneration,
@@ -164,30 +179,107 @@ def prefix_mask(prefix_len: int, total: int, device: str, dtype) -> torch.Tensor
     return mask.masked_fill(~allowed, torch.finfo(dtype).min).unsqueeze(0).unsqueeze(0)
 
 
+def select_token(head, columns, hidden, step: int, trace_from: int | None) -> int:
+    logits = hidden[:, -1] @ head.t()
+    # The upstream rule, `torch.argmax`: the first maximum wins a tie. The
+    # port keeps the higher index (the CUDA kernel's rule), so a reference
+    # tie would be a known difference; `--trace-from` prints the top two so
+    # a fork can be told apart from a rounding-scale near-tie.
+    token = columns[int(torch.argmax(logits[0]))]
+    if trace_from is not None and step >= trace_from:
+        top = torch.topk(logits[0], 2)
+        pad = columns.index(1)
+        print(
+            f"step {step}: {columns[int(top.indices[0])]} {float(top.values[0]):.6f}  "
+            f"{columns[int(top.indices[1])]} {float(top.values[1]):.6f}  "
+            f"gap {float(top.values[0] - top.values[1]):.6f}  "
+            f"pad {float(logits[0][pad]):.6f}",
+            flush=True,
+        )
+    return token
+
+
 @torch.no_grad()
 def run_reference(
-    model, steps: int, image: str, prompt: list[int], fp32_patch, trace_from: int | None = None
+    model,
+    steps: int,
+    image: str,
+    prompt: list[int],
+    fp32_patch,
+    trace_from: int | None = None,
+    decode: str = "recompute",
 ) -> list[int]:
     pixels = torch.from_numpy(deterministic_pixels(image)).to(model.device)
     images = vision_features(model, pixels.permute(0, 3, 1, 2), fp32_patch)
 
     scale = torch.tensor(EMBED_SCALE, dtype=torch.bfloat16, device=model.device)
     ids = torch.tensor(prompt, device=model.device)
-    language = model.model.language_model.embed_tokens(ids) * scale
+    language_model = model.model.language_model
+    language = language_model.embed_tokens(ids) * scale
     prefix = torch.cat([images, language], 0).unsqueeze(0)
     prompt_len = prefix.shape[1]
 
     head = action_window_head(model)
     columns = list(range(VOCAB_SIZE - SKIP_TOKENS - ACTION_VOCAB, VOCAB_SIZE - SKIP_TOKENS)) + EXTRA_TOKENS
-    embed = model.model.language_model.embed_tokens
+    embed = language_model.embed_tokens
     tokens: list[int] = []
+
+    if decode == "cache":
+        # The port's steady state: prefill once, then one row per step through
+        # the same KV cache. Mathematically identical to `recompute`; kept
+        # separate so the two BF16 reduction orders can be told apart.
+        cache = DynamicCache()
+        total = prefix.shape[1]
+        mask = prefix_mask(prompt_len, total, str(model.device), torch.bfloat16)
+        position_ids = torch.arange(total, device=model.device).unsqueeze(0)
+        position_embeddings = language_model.rotary_emb(prefix, position_ids)
+        cache_position = torch.arange(total, device=model.device)
+        hidden = prefix
+        for layer in language_model.layers:
+            hidden = layer(
+                hidden,
+                attention_mask=mask,
+                position_ids=position_ids,
+                position_embeddings=position_embeddings,
+                past_key_value=cache,
+                use_cache=True,
+                cache_position=cache_position,
+            )[0]
+        hidden = language_model.norm(hidden)
+        for step in range(steps):
+            token = select_token(head, columns, hidden, step, trace_from)
+            tokens.append(token)
+            if step + 1 == steps:
+                break
+            position = prompt_len + step
+            row = (embed(torch.tensor([token], device=model.device)) * scale).unsqueeze(0)
+            position_ids = torch.tensor([[position]], device=model.device)
+            position_embeddings = language_model.rotary_emb(row, position_ids)
+            mask = torch.zeros(
+                1, 1, 1, position + 1, dtype=torch.bfloat16, device=model.device
+            )
+            cache_position = torch.tensor([position], device=model.device)
+            hidden = row
+            for layer in language_model.layers:
+                hidden = layer(
+                    hidden,
+                    attention_mask=mask,
+                    position_ids=position_ids,
+                    position_embeddings=position_embeddings,
+                    past_key_value=cache,
+                    use_cache=True,
+                    cache_position=cache_position,
+                )[0]
+            hidden = language_model.norm(hidden)
+        return tokens
+
     for step in range(steps):
         total = prefix.shape[1]
         mask = prefix_mask(prompt_len, total, str(model.device), torch.bfloat16)
         position_ids = torch.arange(total, device=model.device).unsqueeze(0)
-        position_embeddings = model.model.language_model.rotary_emb(prefix, position_ids)
+        position_embeddings = language_model.rotary_emb(prefix, position_ids)
         hidden = prefix
-        for layer in model.model.language_model.layers:
+        for layer in language_model.layers:
             hidden = layer(
                 hidden,
                 attention_mask=mask,
@@ -195,29 +287,56 @@ def run_reference(
                 position_embeddings=position_embeddings,
                 use_cache=False,
             )[0]
-        hidden = model.model.language_model.norm(hidden)
-        logits = hidden[:, -1] @ head.t()
-        # The upstream rule, `torch.argmax`: the first maximum wins a tie. The
-        # port keeps the higher index (the CUDA kernel's rule), so a reference
-        # tie would be a known difference; `--trace-from` prints the top two so
-        # a fork can be told apart from a rounding-scale near-tie.
-        token = columns[int(torch.argmax(logits[0]))]
-        if trace_from is not None and step >= trace_from:
-            top = torch.topk(logits[0], 2)
-            pad = columns.index(1)
-            print(
-                f"step {step}: {columns[int(top.indices[0])]} {float(top.values[0]):.6f}  "
-                f"{columns[int(top.indices[1])]} {float(top.values[1]):.6f}  "
-                f"gap {float(top.values[0] - top.values[1]):.6f}  "
-                f"pad {float(logits[0][pad]):.6f}",
-                flush=True,
-            )
+        hidden = language_model.norm(hidden)
+        token = select_token(head, columns, hidden, step, trace_from)
         tokens.append(token)
         if step + 1 == steps:
             break
         next_row = (embed(torch.tensor([token], device=model.device)) * scale).unsqueeze(0)
         prefix = torch.cat([prefix, next_row], 1)
     return tokens
+
+
+def checkpoint_file(checkpoint: str) -> Path:
+    path = Path(checkpoint)
+    if path.is_dir():
+        candidate = path / "model.safetensors"
+        return candidate if candidate.is_file() else path
+    return path
+
+
+def checkpoint_sha256(checkpoint: str) -> str:
+    digest = hashlib.sha256()
+    with open(checkpoint_file(checkpoint), "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_checkpoint_config(checkpoint: str, views: int, steps: int) -> None:
+    """Cross-check the hand-built PaliGemma config against the LeRobot one.
+
+    The reference builds PaliGemma from hard-coded values, so a checkpoint that
+    disagrees with them would make the reference and the port agree on the same
+    wrong recipe. LeRobot's `config.json` is the only on-disk declaration of the
+    variant, resolution, empty-camera count and action budget, so assert the
+    fields this script duplicates.
+    """
+    root = checkpoint_file(checkpoint).parent
+    path = root / "config.json"
+    if not path.is_file():
+        print(f"note: {path} is missing, skipping the checkpoint config check", flush=True)
+        return
+    config = json.loads(path.read_text())
+    assert config.get("type") == "pi0_fast", config.get("type")
+    assert config.get("paligemma_variant") == "gemma_2b", config.get("paligemma_variant")
+    assert config.get("image_resolution") == [IMAGE_SIZE, IMAGE_SIZE], config.get("image_resolution")
+    visuals = [
+        name for name, feature in config["input_features"].items() if feature.get("type") == "VISUAL"
+    ]
+    empty = int(config.get("empty_cameras", 0))
+    assert len(visuals) - empty == views, (len(visuals), empty, views)
+    assert steps <= int(config.get("max_action_tokens", steps)), steps
 
 
 def main() -> None:
@@ -228,6 +347,12 @@ def main() -> None:
     parser.add_argument("--prompt", choices=["test", "smoke"], default="test")
     parser.add_argument("--device", default="musa")
     parser.add_argument("--attn", choices=["eager", "sdpa"], default="eager")
+    parser.add_argument(
+        "--decode",
+        choices=["recompute", "cache"],
+        default="recompute",
+        help="recompute the prefix each step (independent) or run the port's KV-cache decode",
+    )
     parser.add_argument("--out", default="pi0fast_torch_reference.json")
     parser.add_argument(
         "--trace-from",
@@ -239,6 +364,7 @@ def main() -> None:
     if not args.checkpoint:
         parser.error("pass --checkpoint or set APXINF_PI0FAST_CKPT")
 
+    check_checkpoint_config(args.checkpoint, VIEWS, args.steps)
     model, fp32_patch = load_reference_model(args.checkpoint, args.device, args.attn)
     tokens = run_reference(
         model,
@@ -247,9 +373,13 @@ def main() -> None:
         prompt_ids(args.prompt),
         fp32_patch,
         trace_from=args.trace_from,
+        decode=args.decode,
     )
     document = {
         "source": "transformers PaliGemma eager, FP32 patch embed + BF16 encoder, MUSA",
+        "checkpoint": str(checkpoint_file(args.checkpoint)),
+        "checkpoint_sha256": checkpoint_sha256(args.checkpoint),
+        "command": " ".join(sys.argv),
         "steps": args.steps,
         "input": {
             "views": VIEWS,
@@ -257,6 +387,7 @@ def main() -> None:
             "image": args.image,
             "prompt": args.prompt,
             "attention": args.attn,
+            "decode": args.decode,
             "token_ids": prompt_ids(args.prompt),
         },
         "tokens": tokens,

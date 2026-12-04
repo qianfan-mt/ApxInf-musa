@@ -60,13 +60,6 @@ impl Pi0FastLanguageConfig {
     }
 }
 
-/// Checkpoint-fixed shape profile for CUDA graph capture and workspace sizing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pi0FastPerformanceProfile {
-    pub num_views: usize,
-    pub max_action_tokens: usize,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pi0FastConfig {
     /// Deployable action width decoded by the FAST tokenizer (7 for LIBERO).
@@ -274,13 +267,6 @@ impl Pi0FastConfig {
 
     pub fn max_prefix_len(&self) -> usize {
         self.patch_tokens() + self.max_token_len + 1
-    }
-
-    pub fn performance_profile(&self) -> Pi0FastPerformanceProfile {
-        Pi0FastPerformanceProfile {
-            num_views: self.num_views,
-            max_action_tokens: self.max_action_tokens,
-        }
     }
 
     pub fn validate(&self) -> Result<()> {

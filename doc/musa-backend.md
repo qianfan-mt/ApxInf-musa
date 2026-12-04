@@ -32,7 +32,8 @@ the family refuses FP8 because its argmax decoder has no error budget for a
 guessed activation scale.
 
 It has no prepared or captured execution, matching `pi0fast` on CUDA: `prepare`
-returns an error and every request takes the eager traversal. A fixed-shape plan
+returns an error, every request takes the eager traversal, and `load` rejects
+`execution=require-graph` instead of silently ignoring it. A fixed-shape plan
 would be keyed on the prompt token count, and the policy's prompt
 (`Task: …, State: …`) changes length from frame to frame, so the plan would be
 rebuilt whenever the state string does. The graph saved single-digit
@@ -84,13 +85,21 @@ not: the reference has no ties, and the port's single tie (step 3, between
 255686 and 255689) resolves to the id the reference ranks strictly highest.
 
 The reference's 256-token output is checked in as
-`crates/apxinf-model/tests/fixtures/pi0fast_reference_smoke.json`. The port
-reproduces it id for id over the first 146 steps and then forks: the port
-attends over its KV cache while the reference recomputes the prefix, and after
-~140 steps of a degenerate pad loop the reference's top three logits sit within
-0.19 of each other, so the two BF16 reduction orders decide the argmax.
-`matches_the_torch_eager_reference_token_for_token` therefore pins the first 128
-ids -- well before that fork -- and the fixture still carries the whole budget.
+`crates/apxinf-model/tests/fixtures/pi0fast_reference_smoke.json`, together with
+the checkpoint's SHA-256 and the command that produced it; the script also
+asserts its hand-built config against the checkpoint's LeRobot `config.json`
+(variant, resolution, empty-camera count, action budget). The port reproduces
+the stream id for id over the first 146 steps and then forks. Step 146 is
+numerically undecidable in BF16, not a port bug: running the same `transformers`
+model with a `DynamicCache` instead of recomputing the prefix (`--decode cache`)
+leaves the recompute stream at exactly step 146, and the port agrees with both
+references up to that step. At 146 the three orders pick three ids from one
+top-3 cluster (255693 for recompute, 255692 for the cache, pad for the port)
+whose spread is at most 0.19; the cache's own top two there are exactly tied.
+`matches_the_torch_eager_reference_token_for_token` therefore pins the first
+128 ids -- well before that fork -- and the fixture still carries the whole
+budget; `scripts/pi0fast_musa_compare.py --compare-tokens 256` prints where the
+fork lands.
 
 The window's `|` terminator is 235371, and it never appears in this stream, so
 the fixture cannot exercise an early stop on a real terminator. The policy's

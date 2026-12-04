@@ -15,8 +15,13 @@
 //! `scripts/pi0fast_torch_reference.py`, `eager_run_reads_new_inputs` checks
 //! that a second request's pixels replace the first answer, and
 //! `stop_token_ends_the_decode_early` pins the terminator behaviour.
+//!
+//! Every test takes [`serial`] before loading, because two live copies of the
+//! checkpoint exceed this machine's memory and the default parallel test runner
+//! would otherwise be OOM-killed.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use apxinf_core::{Device, RngKey, Tensor};
 use apxinf_model::auto::{AutoModel, LoadOptions, LoadedModel};
@@ -24,6 +29,13 @@ use apxinf_model::vla::{
     InitialLatent, Observation, VlaContract, VlaMetadata, VlaRequest, VlaRuntime,
     VisionObservation,
 };
+
+/// Serialise the device tests: each one loads the full checkpoint, and the
+/// allocator keeps it alive for the whole test.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn load() -> Box<dyn VlaRuntime> {
     let path = PathBuf::from(
@@ -108,8 +120,10 @@ fn reference_observation(contract: &VlaContract) -> Observation {
 ///
 /// ```text
 /// python scripts/pi0fast_torch_reference.py --checkpoint <ckpt> \
-///   --steps 256 --image pattern --prompt smoke --attn eager
+///   --steps 256 --image pattern --prompt smoke --attn eager --decode recompute
 /// ```
+///
+/// The fixture also records the checkpoint's SHA-256 and that command.
 ///
 /// The reference is `transformers`' PaliGemma with the SigLIP patch projection
 /// at FP32 from the checkpoint's own tensors and the tower, projector and Gemma
@@ -134,12 +148,16 @@ fn reference_tokens() -> Vec<u32> {
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
 fn matches_the_torch_eager_reference_token_for_token() {
+    let _serial = serial();
     // The two sides agree id for id over the first 146 steps of this frame and
-    // then fork: the port attends over its KV cache while the reference
-    // recomputes the prefix, and after ~140 steps of a degenerate pad loop the
-    // reference's top three logits sit within 0.19 of each other, so their BF16
-    // reduction orders decide the argmax. The pinned length stops well before
-    // that fork; the checked-in fixture still carries the whole budget.
+    // then fork. Step 146 is numerically undecidable in BF16, not a port bug:
+    // the same `transformers` model with a KV cache instead of a prefix
+    // recompute (`--decode cache`) also leaves this stream at exactly step 146,
+    // and at that step the three orders pick three ids from one top-3 cluster
+    // (255693 recompute, 255692 cache, pad port) within 0.19; the cache's own
+    // top two are exactly tied there. The pinned
+    // length stops well before that fork; the checked-in fixture still carries
+    // the whole budget, and the compare script prints where the fork lands.
     const COMPARED_TOKENS: usize = 128;
     let runtime = load();
     let contract = runtime.contract();
@@ -167,6 +185,7 @@ fn matches_the_torch_eager_reference_token_for_token() {
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
 fn eager_run_reads_new_inputs_and_is_repeatable() {
+    let _serial = serial();
     let runtime = load();
     let contract = runtime.contract();
     let first_observation = rgb_observation(&contract, true);
@@ -199,6 +218,7 @@ fn eager_run_reads_new_inputs_and_is_repeatable() {
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
 fn stop_token_ends_the_decode_early() {
+    let _serial = serial();
     let runtime = load();
     let contract = runtime.contract();
     let observation = reference_observation(&contract);

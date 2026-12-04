@@ -223,14 +223,6 @@ impl Pi0FastBf16Runtime {
         self.backend.as_ref()
     }
 
-    pub(super) fn backend(&self) -> &Arc<RuntimeBackend> {
-        &self.backend
-    }
-
-    pub(super) fn config(&self) -> &Pi0FastConfig {
-        &self.config
-    }
-
     /// Run `operation` inside the persistent arena. The session is kept while
     /// its capacity covers the call; a larger prompt only replaces it when the
     /// estimate no longer fits, since every prepare traversal clears its own

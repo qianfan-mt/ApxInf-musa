@@ -34,10 +34,10 @@ def main() -> int:
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--reference", required=True)
     parser.add_argument("--device", default="musa:0")
-    # The port caches KV while the reference recomputes the prefix; after ~140
-    # steps of a degenerate pad loop the two BF16 reduction orders decide a
-    # near-tied argmax, so the two streams fork there. Compare well before that
-    # and still report where the fork lands.
+    # The port and the reference fork at step 146 of this frame: the reference
+    # itself is unstable there -- its KV-cache and recompute variants pick
+    # different ids -- so compare before the fork and still report where it
+    # lands.
     parser.add_argument("--compare-tokens", type=int, default=128)
     args = parser.parse_args()
 

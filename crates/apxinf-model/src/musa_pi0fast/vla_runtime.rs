@@ -18,8 +18,8 @@ use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use crate::vla::{
-    Action, ImageLayout, InferenceSpec, Observation, PreparedInference, VisionObservation,
-    VlaContract, VlaRequest, VlaRuntime,
+    Action, ExecutionPolicy, ImageLayout, InferenceSpec, Observation, PreparedInference,
+    VisionObservation, VlaContract, VlaRequest, VlaRuntime,
 };
 
 use super::backend::{ops, Context as MusaContext, DeviceBuffer as MusaBuffer};
@@ -273,6 +273,12 @@ pub fn load(
             "π0-FAST on MUSA has no FP8 path, so a calibration profile cannot be used"
                 .into(),
         ));
+    }
+    // The family has no captured execution (CUDA's `pi0fast` has none either),
+    // so a caller that insists on a graph must hear about it at load rather than
+    // discover it when `prepare` fails.
+    if options.execution_policy == Some(ExecutionPolicy::RequireGraph) {
+        return Err(Error::UnsupportedOp("π0-FAST MUSA graph capture"));
     }
     let root = artifact_root(path);
     let config_path = root.join("config.json");
